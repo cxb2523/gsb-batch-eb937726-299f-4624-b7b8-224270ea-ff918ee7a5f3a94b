@@ -260,7 +260,7 @@ python3 "$SCRIPT_PATH" --setup-chrome --reset-chrome-profile --cdp-port 9222
 1. **--check CDP 不通** → 运行 `--setup-chrome`
 2. **--check 未登录** → 在专用 Chrome 中访问 zhipin.com 登录，或重新运行 `--setup-chrome`
 3. **薪资空白** → 通常是未登录、登录态失效或接口未返回 `salaryDesc`；先重新登录，不要优先做字体解密或 DOM fallback
-4. **抓取中断** → 重新运行即可，增量写入 + 自动去重
+4. **抓取中断** → 重新运行即可，列表每页原子增量写入 + 按 `job_id` 自动去重；详情文件按 `job_id` 与列表对齐，登录墙/CDP 断连终止后重跑同一 `--detail-output`（或固定 `--output`/`--detail-output`）会自动跳过已有有效 JD 的岗位，只补未完成部分，已完成详情不会被覆盖
 5. **端口占用** → `--cdp-port 9223` 换端口
 6. **Chrome 启动失败** → `--cdp-port 9223` 换端口，或用 `--reset-chrome-profile` 重建专用 profile
 

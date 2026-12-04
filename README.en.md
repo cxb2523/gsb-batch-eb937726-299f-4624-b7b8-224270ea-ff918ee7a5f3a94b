@@ -55,7 +55,8 @@ Right after scraping you get: salary ranges, experience requirements, top skill 
 - Dual JSON / CSV output
 - Detail-page JD scraping + skill analysis
 - Aggregated summary + copy-paste prompt after scraping
-- Incremental writes (no data loss on crash)
+- Atomic incremental writes (temp file + `os.replace`): each list page is persisted immediately; a transient CDP error or Ctrl+C never loses already-scraped jobs; per-page incremental writes and the final write share the same `job_id`-deduped result, so a result file is never left empty or half-written
+- Resumable detail scraping: detail files align with the list by `job_id`; when a detail page hits a login wall or the CDP connection drops mid-run, completed valid JDs stay in the output file, and re-running the same command skips jobs that already have a valid JD and only fetches the rest; every per-detail CDP target and WebSocket is released on the success, invalid-page-skip, and login-wall paths
 - One-shot environment check + persistent isolated Chrome/Chromium CDP profile
 - Multi-dimension filters (scale, funding, salary, experience, degree, industry)
 - macOS + Linux + Windows support; macOS automatically detects Google Chrome or Chromium; Windows is verified by unit tests and basic CLI checks (GBK console crash fixed) and supports Chrome or Microsoft Edge CDP; real scraping flows still welcome feedback
@@ -306,11 +307,13 @@ This is a Chrome-CDP-based BOSS Zhipin crawler. Core flow:
 2. Navigate to the real search page and **passively capture the page's own search-API responses** via the CDP `Network` domain (no injected requests, avoiding BOSS risk-control flags on injected XHRs)
 3. Pagination scrolls the page to trigger its own infinite-scroll loading and keeps listening; the API returns plaintext `salaryDesc`, bypassing the front-end font obfuscation
 4. The list API preserves `securityId` / `lid` context, carried into the detail page
-5. Each page is written to disk immediately, deduped by `job_id`
+5. Each page is atomically written to disk immediately, deduped by `job_id`; per-page incremental writes and the final write call the same save path with the same cumulative deduped list, so on an abnormal exit the on-disk job count is never below the number of jobs printed for this run
 
 DOM extraction is not used for the list by default, since DOM salaries may be hit by font-based obfuscation. Only when `--allow-dom-fallback` is explicitly passed will it fall back to DOM when the API returns no data.
 
-For detail pages, the scraper only extracts a section containing the job-description heading. Full-page `body` text is diagnostic input for detecting login walls and navigation shells and is never written directly as a JD. If the page contains the login-to-view-full-content marker, the crawl fails explicitly and stops before truncated text, recruiter metadata, company sections, or recommended jobs can be saved as a complete JD.
+For detail pages, the scraper only extracts a section containing the job-description heading. Full-page `body` text is diagnostic input for detecting login walls and navigation shells and is never written directly as a JD. If the page contains the login-to-view-full-content marker, the crawl fails explicitly and stops with exit code 1 and a re-login hint before truncated text, recruiter metadata, company sections, or recommended jobs can be saved as a complete JD.
+
+**Interruption and resume**: every JSON write goes through a temp file + fsync + `os.replace` atomic swap, so an interruption mid-write leaves the last complete file in place — never an empty or half-written JSON and no leftover `.tmp` files. For the list, a transient CDP failure (timeout / WebSocket drop) or Ctrl+C triggers a graceful stop, one final unified flush, and best-effort closing of the search tab and CDP connection created for this run (cleanup failures never block the flush). Each detail job uses its own CDP connection and tab, released uniformly in a `finally` block on success, invalid-page skip, login-wall abort, or CDP error. Before detail scraping starts, the detail output file is loaded as the resume baseline: jobs whose `job_id` already has a non-empty JD (aligned with the list `job_id`, with `job_link` as a fallback) are skipped; after a login-wall stop, re-running with the same `--detail-output` (or a fixed `--output`/`--detail-output` pair) fills only the missing jobs without overwriting completed details.
 
 `--input ... --analysis --no-detail` first loads `--detail-output`, then the `boss_details_*.json` with the same timestamp in the same dir as the input list, and finally the newest detail file under `~/.boss-zhipin-scraper/job-result`.
 

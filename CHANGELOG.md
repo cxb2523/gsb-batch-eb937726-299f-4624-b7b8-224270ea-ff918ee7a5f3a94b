@@ -2,6 +2,15 @@
 
 ## 未发布
 
+### 修复
+- 抓取中途 CDP 断连 / Ctrl+C 的落盘与资源释放一致性加固（验收 A1-A6，全 mock 回归 15 例）：
+  - **列表**：每页增量写与结束前最终写收敛到同一个 `persist_list_snapshot()`，始终传入同一份按 `job_id` 去重的累积 `all_jobs`；异常退出时磁盘 jobs 不少于本轮已打印条数，结果文件始终是可解析的完整 JSON。新增 `release_cdp_page` / `close_cdp_target` / `close_cdp_connection` best-effort 清理 helper，`scrape_list` 的 `finally` 统一走它——`Target.closeTarget` 自身因连接抖动抛错时仍会执行 `ws.close()`，清理异常不再掩盖原始异常或跳过最终落盘；`create_page_session` 在 create/attach 中途失败时会关掉半成品 target。
+  - **详情**：`scrape_details` 新增断点续抓——启动时读取 `--detail-output` 已有详情（兼容裸列表与 `{details|jobs}` 结构、损坏文件降级为空），与列表按 `job_id` 对齐（`job_link` 兜底），已有非空 JD 的岗位重跑时不再打开详情页；历史详情与本轮新结果经 `merge_details_from_lists` 合并为**同一份 canonical 去重结果**，每页增量写、登录墙/异常终止写、最终写全部写它，固定输出文件不会被新一轮的部分结果覆盖成空。
+  - **详情资源生命周期**：每个详情页的 `CDPSession` + target 改为内层 `try/finally` 统一释放，成功、无效页跳过、登录墙终止、CDP 瞬态异常四条路径都保证 closeTarget + close 各一次，且清理抖动不泄漏连接/标签页；登录墙改抛 `DetailLoginAbortError`（仍是 `RuntimeError` 子类，旧 `assertRaises(RuntimeError, "login expired")` 兼容），外层 `finally` 先原子落盘已完成详情再传播。
+  - **CLI**：`main` 捕获详情登录墙中止与 `CDP_TRANSIENT_EXCEPTIONS`，打印「已保留详情 + 重新登录后重跑自动跳过」提示并以退出码 1 干净退出（Ctrl+C 为 130），不再裸 traceback；异常路径不触发 `--close-chrome`，保留专用浏览器登录态。
+  - `_atomic_write_json` 维持临时文件 + fsync + `os.replace`，写入中 `KeyboardInterrupt`/序列化失败时目标文件保持上一次完整内容且无 `.tmp` 残留（补 KeyboardInterrupt 回归）。
+  - 文档：README 双语「特性」「工作原理」补中断恢复/详情续跑与资源释放语义；`tests/test_chrome_setup.py` 新增 `ResiliencePersistenceTests`（15 例，含脚本化假 CDP 与 main 进程级退出断言），全量 148 个测试通过。
+
 ### 新增
 - 一键发版工作流（#107 后续）：`make-release.yml`（Actions → Run workflow 填版本号）自动完成版本四处对齐 + `uv lock` + CHANGELOG 定版 + 全量单测，并推好 `release/vX.Y.Z` 分支给出开 PR 链接；`release.yml` 改为双路触发——release PR 合并进 master 时按提交首行识别 `chore(release): x.y.z` 自动补打 tag 并构建发布（手动 `git push tag v*` 的老路继续可用），发版手动动作只剩「开 PR 并合并」。事件链刻意不依赖 GITHUB_TOKEN 触发下游（GitHub 防递归会吞掉 bot 开的 PR/推的 tag，且本仓库分支保护对管理员也强制必需 check）。`release.yml` 现额外附稳定文件名的 `boss_zhipin_scraper-latest-py3-none-any.whl`，支持 `releases/latest/download/` 固定 URL 永远装最新版（pip 以 wheel 元数据识别版本，实测通过）。README 双语「安装」章节新增方式 6（pip / uv 直接安装），CLI 章节补 latest 固定 URL。`package-skill.sh` 的 `sed -i` 改为 BSD/GNU 双平台兼容（make-release 在 ubuntu 上复用该脚本）
 

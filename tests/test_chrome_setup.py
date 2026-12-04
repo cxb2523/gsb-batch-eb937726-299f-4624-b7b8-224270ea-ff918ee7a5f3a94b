@@ -1870,6 +1870,146 @@ class FakeCaptureCDP:
         pass
 
 
+# ---- A1-A6 异常路径回归用的脚本化假 CDP（列表瞬态断连 / 详情三路径）----
+
+DETAIL_OK_JD = (
+    "职位描述\n"
+    "负责系统设计与开发，要求熟悉 Python、CDP 自动化与分布式协作。\n" * 6
+)
+DETAIL_LOGIN_PAGE = "职位描述\n" + "正常岗位职责内容 " * 20 + "登录查看完整内容"
+DETAIL_NAV_PAGE = "首页 职位 公司 无障碍专区 更多导航入口"
+
+
+class ScriptedDetailCDP:
+    """每个详情页一个假 CDP 会话，记录 target 关闭与连接释放次数。
+
+    outcome: "ok" 返回通过 extract_detail_fields 校验的长 JD；
+    "login" 返回含「登录查看完整内容」的登录墙页面；
+    "invalid" 返回只有导航外壳、没有职位描述的页面。
+    """
+
+    def __init__(self, job_id, outcome="ok", close_raises=False, eval_raises=None):
+        self.job_id = job_id
+        self.outcome = outcome
+        self.close_raises = close_raises
+        self.eval_raises = eval_raises
+        self.sent = []
+        self.close_calls = 0
+        self.closed = False
+        self.target_close_params = []
+        self.target_id = f"scripted-target-{job_id}"
+        self.session_id = f"scripted-session-{job_id}"
+
+    def send(self, method, params=None, sid=None):
+        self.sent.append((method, params or {}))
+        if method == "Target.createTarget":
+            return {"result": {"targetId": self.target_id}}
+        if method == "Target.attachToTarget":
+            return {"result": {"sessionId": self.session_id}}
+        if method == "Target.closeTarget":
+            self.target_close_params.append(params or {})
+            if self.close_raises:
+                raise TimeoutError("simulated CDP closeTarget reset")
+            return {"result": {}}
+        return {"result": {}}
+
+    def eval_js(self, js, sid):
+        # EXTRACT_DETAIL_JS 内含「职位描述」选择/切分逻辑；滚动脚本不含。
+        if not js or "职位描述" not in js:
+            return None
+        if self.eval_raises is not None:
+            raise self.eval_raises
+        if self.outcome == "login":
+            return json.dumps({"jd": "", "page_text": DETAIL_LOGIN_PAGE, "tags": []},
+                             ensure_ascii=False)
+        if self.outcome == "invalid":
+            return json.dumps({"jd": "", "page_text": DETAIL_NAV_PAGE, "tags": []},
+                             ensure_ascii=False)
+        return json.dumps(
+            {"jd": DETAIL_OK_JD, "page_text": DETAIL_OK_JD, "tags": ["Python", "CDP"]},
+            ensure_ascii=False,
+        )
+
+    def close(self):
+        self.close_calls += 1
+        self.closed = True
+
+
+class ScriptedDetailCDPFactory:
+    """按抓取顺序为每个实际创建会话的岗位产出一个 ScriptedDetailCDP。
+
+    plan 为 ``[(job_id, outcome), ...]``；被续跑跳过的岗位不会创建会话，
+    因此 plan 只需包含真正会打开详情页的岗位，顺序即创建顺序。
+    """
+
+    def __init__(self, plan, close_raises_by_job=None, eval_raises=None):
+        self.plan = list(plan)
+        self.close_raises_by_job = set(close_raises_by_job or ())
+        self.eval_raises = eval_raises
+        self.created = []
+
+    def __call__(self, cdp_port=9222):
+        index = len(self.created)
+        job_id, outcome = self.plan[index]
+        cdp = ScriptedDetailCDP(
+            job_id,
+            outcome,
+            close_raises=job_id in self.close_raises_by_job,
+            eval_raises=self.eval_raises,
+        )
+        self.created.append(cdp)
+        return cdp
+
+
+class ScriptedListCDP:
+    """列表抓取假 CDP：首次 drain 交付第 1 页 joblist 事件，第 N 次 drain 抛异常。"""
+
+    def __init__(self, page1_body, drain_fail_call=2, drain_exc=None,
+                 close_target_raises=False):
+        self.events = []
+        self.sent = []
+        self._body = page1_body
+        self.drain_calls = 0
+        self.drain_fail_call = drain_fail_call
+        self.drain_exc = drain_exc or TimeoutError("simulated CDP reset on page 2")
+        self.close_target_raises = close_target_raises
+        self.close_calls = 0
+        self.target_closes = []
+
+    @property
+    def sent_methods(self):
+        return [method for method, _ in self.sent]
+
+    def send(self, method, params=None, sid=None):
+        self.sent.append((method, params or {}))
+        if method == "Target.createTarget":
+            return {"result": {"targetId": "list-target"}}
+        if method == "Target.attachToTarget":
+            return {"result": {"sessionId": "list-session"}}
+        if method == "Target.closeTarget":
+            self.target_closes.append((params or {}).get("targetId"))
+            if self.close_target_raises:
+                raise TimeoutError("simulated closeTarget reset")
+            return {"result": {}}
+        if method == "Network.getResponseBody":
+            return {"result": {"body": self._body, "base64Encoded": False}}
+        return {"result": {}}
+
+    def drain_events(self, duration):
+        self.drain_calls += 1
+        if self.drain_calls == self.drain_fail_call:
+            raise self.drain_exc
+        if self.drain_calls == 1:
+            self.events.extend(make_joblist_events("r1"))
+
+    def eval_js(self, js, sid):
+        self.sent.append(("Runtime.evaluate", {"expression": js}))
+        return None
+
+    def close(self):
+        self.close_calls += 1
+
+
 def chrome_cmdline(cdp_port, user_data_dir):
     """返回符合当前平台的 chrome 命令行（unquoted user-data-dir，测试 unquoted 解析）。"""
     if platform.system() == "Windows":
@@ -2466,6 +2606,490 @@ class CompanyFilterTests(unittest.TestCase):
         self.assertEqual(len(source["jobs"]), 2)
         scrape_list.assert_not_called()
         scrape_details.assert_not_called()
+
+
+class ResiliencePersistenceTests(unittest.TestCase):
+    """验收 A1-A6：CDP 断连/中断路径的增量落盘、同一去重结果与资源释放。
+
+    全部使用本地构造 JSON + 脚本化假 CDP，不依赖真实 Chrome/网络/登录。
+    对应任务验收：
+      A1 列表第 2 页瞬态异常后文件仍含第 1 页全部去重岗位且 JSON 可解析
+      A2 列表异常后 Target.closeTarget 与 ws.close 各调用一次（清理自身抖动也不跳过）
+      A3 详情第 2 页登录墙终止时文件保留第 1 条有效详情且以错误退出
+      A4 详情成功/无效跳过/登录墙三条路径每个 target 与连接都释放
+      A5 重跑时已有有效 JD 的 job_id 不再重复抓取
+      A6 写入过程中断时目标文件保持上一次完整内容且无 .tmp 残留
+    """
+
+    def setUp(self):
+        self.module = load_module()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = pathlib.Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _jobs(self, ids):
+        return [
+            {
+                "job_id": jid,
+                "title": f"岗位-{jid}",
+                "boss_name": f"公司-{jid}",
+                "salary": "20-40K",
+                "salary_source": "api",
+                "location": "上海·浦东",
+                "tags": "3-5年 | 本科",
+                "job_link": f"https://www.zhipin.com/job_detail/{jid}.html",
+                "security_id": "sec",
+                "lid": "lid",
+            }
+            for jid in ids
+        ]
+
+    def _detail_patches(self, factory):
+        return [
+            mock.patch.object(self.module, "CDPSession", side_effect=factory),
+            mock.patch("time.sleep", lambda s: None),
+            mock.patch.object(self.module, "random", random.Random(7)),
+        ]
+
+    def _start(self, patches):
+        for patch_cm in patches:
+            patch_cm.start()
+
+    def _stop(self, patches):
+        for patch_cm in reversed(patches):
+            patch_cm.stop()
+
+    def _list_page1_body(self):
+        page1 = {
+            "code": 0,
+            "zpData": {"hasMore": True, "jobList": [
+                {"jobName": "A", "salaryDesc": "10K", "encryptJobId": "e1"},
+                {"jobName": "B", "salaryDesc": "20K", "encryptJobId": "e2"},
+            ]},
+        }
+        return json.dumps(page1)
+
+    def _run_list_fake(self, cdp, pages=3):
+        module = self.module
+        out = str(self.tmp_path / "jobs.json")
+        cdp._body = self._list_page1_body()
+        module._request_counter = 0
+        patches = [
+            mock.patch.object(module, "CDPSession", lambda port=9222: cdp),
+            mock.patch.object(module, "resolve_city", return_value=("上海", "101020100")),
+            mock.patch("time.sleep", lambda s: None),
+            mock.patch.object(module, "random", random.Random(7)),
+        ]
+        self._start(patches)
+        try:
+            result = module.scrape_list(
+                "Java", "上海", pages, {}, out, cdp_port=9333,
+            )
+        finally:
+            self._stop(patches)
+        return result, out
+
+    # ----- A1 / A2：列表瞬态异常落盘与释放 -----
+
+    def test_a1_list_transient_page2_keeps_page1_dedup_jobs(self):
+        module = self.module
+        cdp = ScriptedListCDP(self._list_page1_body())
+
+        result, out = self._run_list_fake(cdp)
+
+        self.assertEqual(result["total"], 2)
+        # 文件必须是可解析的完整 JSON，且不少于本轮已打印/累计的条数
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(
+            [j["job_id"] for j in saved["jobs"]],
+            [j["job_id"] for j in result["jobs"]],
+        )
+        self.assertEqual(len(saved["jobs"]), 2)
+        # A2：本轮唯一 target 关闭一次、WS 关闭一次
+        self.assertEqual(cdp.target_closes, ["list-target"])
+        self.assertEqual(cdp.close_calls, 1)
+
+    def test_a2_list_cleanup_still_closes_ws_when_close_target_raises(self):
+        cdp = ScriptedListCDP(self._list_page1_body(), close_target_raises=True)
+
+        # 清理路径自身抖动不得外抛、不得跳过 ws.close
+        result, out = self._run_list_fake(cdp)
+
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(cdp.target_closes, ["list-target"])
+        self.assertEqual(cdp.close_calls, 1)
+        with open(out, encoding="utf-8") as f:
+            json.load(f)
+
+    def test_list_keyboard_interrupt_persists_and_releases_target(self):
+        cdp = ScriptedListCDP(self._list_page1_body(), drain_exc=KeyboardInterrupt())
+
+        result, out = self._run_list_fake(cdp)
+
+        self.assertEqual(result["total"], 2)
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(len(saved["jobs"]), 2)
+        self.assertEqual(cdp.target_closes, ["list-target"])
+        self.assertEqual(cdp.close_calls, 1)
+
+    def test_list_incremental_and_final_write_share_one_dedup_result(self):
+        module = self.module
+        out = str(self.tmp_path / "jobs.json")
+        page1 = {
+            "code": 0,
+            "zpData": {"hasMore": True, "jobList": [
+                {"jobName": "A", "salaryDesc": "10K", "encryptJobId": "e1"},
+                {"jobName": "B", "salaryDesc": "20K", "encryptJobId": "e2"},
+            ]},
+        }
+        page2 = {
+            "code": 0,
+            "zpData": {"hasMore": False, "jobList": [
+                {"jobName": "B", "salaryDesc": "20K", "encryptJobId": "e2"},
+                {"jobName": "C", "salaryDesc": "30K", "encryptJobId": "e3"},
+            ]},
+        }
+        cdp = ScriptedListCDP(json.dumps(page1), drain_fail_call=99)
+        wait_calls = {"n": 0}
+
+        def wait_next_response(capture, timeout, trigger=None, poll=0.5):
+            wait_calls["n"] += 1
+            if wait_calls["n"] == 1:
+                if trigger is not None:
+                    trigger()
+                return page1
+            return page2
+
+        flush_inputs = []
+        real_flush = module.flush_jobs
+
+        def spy_flush(path, meta, jobs):
+            flush_inputs.append(jobs)
+            return real_flush(path, meta, jobs)
+
+        module._request_counter = 0
+        patches = [
+            mock.patch.object(module, "CDPSession", lambda port=9222: cdp),
+            mock.patch.object(module, "resolve_city", return_value=("上海", "101020100")),
+            mock.patch("time.sleep", lambda s: None),
+            mock.patch.object(module, "random", random.Random(7)),
+            mock.patch.object(
+                module.NetworkJoblistCapture,
+                "wait_next_response",
+                wait_next_response,
+            ),
+            mock.patch.object(module, "flush_jobs", side_effect=spy_flush),
+        ]
+        self._start(patches)
+        try:
+            result = module.scrape_list("Java", "上海", 2, {}, out, cdp_port=9333)
+        finally:
+            self._stop(patches)
+
+        expected_ids = [
+            hashlib.md5(f"https://www.zhipin.com/job_detail/e{idx}.html".encode()).hexdigest()[:16]
+            for idx in (1, 2, 3)
+        ]
+        self.assertEqual([j["job_id"] for j in result["jobs"]], expected_ids)
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([j["job_id"] for j in saved["jobs"]], expected_ids)
+        # 每次增量写与最终写收到的都是同一份累积去重列表对象
+        self.assertTrue(flush_inputs)
+        self.assertTrue(all(jobs is result["jobs"] for jobs in flush_inputs))
+        self.assertIs(flush_inputs[-1], result["jobs"])
+
+    # ----- A3 / A4：详情登录墙保留 + 三路径释放 -----
+
+    def test_a3_detail_login_wall_keeps_completed_and_raises(self):
+        module = self.module
+        out = self.tmp_path / "details.json"
+        jobs = self._jobs(["j1", "j2", "j3"])
+        factory = ScriptedDetailCDPFactory([("j1", "ok"), ("j2", "login")])
+        patches = self._detail_patches(factory)
+        self._start(patches)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "login expired"):
+                module.scrape_details({"jobs": jobs}, output_path=str(out))
+        finally:
+            self._stop(patches)
+
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([d["job_id"] for d in saved], ["j1"])
+        self.assertEqual([c.job_id for c in factory.created], ["j1", "j2"])
+        for cdp in factory.created:
+            self.assertEqual(cdp.close_calls, 1)
+            self.assertTrue(cdp.closed)
+            self.assertEqual(
+                [p.get("targetId") for p in cdp.target_close_params],
+                [cdp.target_id],
+            )
+
+    def test_a4_detail_success_skip_login_all_release_resources(self):
+        module = self.module
+        out = self.tmp_path / "details.json"
+        jobs = self._jobs(["ok1", "inv1", "login1"])
+        factory = ScriptedDetailCDPFactory([
+            ("ok1", "ok"), ("inv1", "invalid"), ("login1", "login"),
+        ])
+        patches = self._detail_patches(factory)
+        self._start(patches)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "login expired"):
+                module.scrape_details({"jobs": jobs}, output_path=str(out))
+        finally:
+            self._stop(patches)
+
+        self.assertEqual(
+            [c.job_id for c in factory.created],
+            ["ok1", "inv1", "login1"],
+        )
+        for cdp in factory.created:
+            self.assertEqual(cdp.close_calls, 1, f"{cdp.job_id} 连接未释放")
+            self.assertEqual(
+                [p.get("targetId") for p in cdp.target_close_params],
+                [cdp.target_id],
+                f"{cdp.job_id} target 未关闭",
+            )
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([d["job_id"] for d in saved], ["ok1"])
+
+    def test_detail_success_still_closes_ws_when_target_close_raises(self):
+        module = self.module
+        out = self.tmp_path / "details.json"
+        factory = ScriptedDetailCDPFactory(
+            [("ok1", "ok")], close_raises_by_job={"ok1"},
+        )
+        patches = self._detail_patches(factory)
+        self._start(patches)
+        try:
+            result = module.scrape_details(
+                {"jobs": self._jobs(["ok1"])}, output_path=str(out),
+            )
+        finally:
+            self._stop(patches)
+
+        cdp = factory.created[0]
+        self.assertEqual(cdp.close_calls, 1)
+        self.assertTrue(cdp.closed)
+        self.assertEqual([d["job_id"] for d in result], ["ok1"])
+
+    # ----- A5：重跑按 job_id 跳过已有有效 JD -----
+
+    def test_a5_rerun_skips_jobs_with_existing_valid_jd(self):
+        module = self.module
+        out = self.tmp_path / "details.json"
+        jobs = self._jobs(["j1", "j2", "j3"])
+
+        # 第一轮：j1 成功，j2 撞登录墙终止；文件保留 j1
+        factory1 = ScriptedDetailCDPFactory([("j1", "ok"), ("j2", "login")])
+        patches1 = self._detail_patches(factory1)
+        self._start(patches1)
+        try:
+            with self.assertRaises(RuntimeError):
+                module.scrape_details({"jobs": jobs}, output_path=str(out))
+        finally:
+            self._stop(patches1)
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual([d["job_id"] for d in json.load(f)], ["j1"])
+
+        # 第二轮（同一详情文件）：j1 已有有效 JD 必须跳过，只抓 j2/j3
+        factory2 = ScriptedDetailCDPFactory([("j2", "ok"), ("j3", "ok")])
+        patches2 = self._detail_patches(factory2)
+        self._start(patches2)
+        try:
+            result = module.scrape_details({"jobs": jobs}, output_path=str(out))
+        finally:
+            self._stop(patches2)
+
+        self.assertEqual([c.job_id for c in factory2.created], ["j2", "j3"])
+        self.assertEqual([d["job_id"] for d in result], ["j1", "j2", "j3"])
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([d["job_id"] for d in saved], ["j1", "j2", "j3"])
+        # 上一轮的 j1 记录原样保留（JD 正文在），没有被新结果覆盖成空
+        self.assertIn("负责系统设计与开发", saved[0]["jd"])
+        for cdp in factory2.created:
+            self.assertEqual(cdp.close_calls, 1)
+
+    def test_abort_path_preserves_seeded_details_in_fixed_file(self):
+        module = self.module
+        out = self.tmp_path / "details.json"
+        jobs = self._jobs(["j1", "j2"])
+        seeded = [module.build_detail_record(jobs[0], {"jd": DETAIL_OK_JD, "tags": ["Old"]})]
+        out.write_text(json.dumps(seeded, ensure_ascii=False), encoding="utf-8")
+
+        # j1 已有有效 JD → 跳过；j2 登录墙终止
+        factory = ScriptedDetailCDPFactory([("j2", "login")])
+        patches = self._detail_patches(factory)
+        self._start(patches)
+        try:
+            with self.assertRaises(RuntimeError):
+                module.scrape_details({"jobs": jobs}, output_path=str(out))
+        finally:
+            self._stop(patches)
+
+        self.assertEqual([c.job_id for c in factory.created], ["j2"])
+        with open(out, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([d["job_id"] for d in saved], ["j1"])
+
+    # ----- A6：原子写中断不留半截/ tmp -----
+
+    def test_a6_atomic_write_keyboard_interrupt_keeps_last_content(self):
+        module = self.module
+        target = self.tmp_path / "jobs.json"
+        target.write_text(
+            json.dumps({"jobs": [{"job_id": "prev"}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with mock.patch.object(module.json, "dump", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                module._atomic_write_json(str(target), {"jobs": [{"job_id": "new"}]})
+
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"jobs": [{"job_id": "prev"}]})
+        leftovers = [
+            name for name in os.listdir(self.tmp_path)
+            if name.startswith("jobs.json.tmp")
+        ]
+        self.assertEqual(leftovers, [])
+
+    # ----- 续跑加载/对齐与清理 helper 单元测试 -----
+
+    def test_load_resume_details_supports_shapes_and_corruption(self):
+        module = self.module
+        list_path = self.tmp_path / "details.json"
+        list_path.write_text(json.dumps([
+            {"job_id": "a", "jd": "有效 JD 正文 " * 10, "job_link": "https://x/a"},
+            {"job_id": "b", "jd": "", "job_link": "https://x/b"},
+            {"job_id": "c"},
+        ], ensure_ascii=False), encoding="utf-8")
+        details, done_ids, done_links = module.load_resume_details(str(list_path))
+        self.assertEqual(len(details), 3)
+        self.assertEqual(done_ids, {"a"})
+        self.assertIn("https://x/a", done_links)
+
+        dict_path = self.tmp_path / "dict_details.json"
+        dict_path.write_text(
+            json.dumps({"details": [{"job_id": "d", "jd": "x" * 50}]}),
+            encoding="utf-8",
+        )
+        _details, ids, _links = module.load_resume_details(str(dict_path))
+        self.assertEqual(ids, {"d"})
+
+        bad_path = self.tmp_path / "bad.json"
+        bad_path.write_text("{not valid json", encoding="utf-8")
+        self.assertEqual(
+            module.load_resume_details(str(bad_path)), ([], set(), set()),
+        )
+        self.assertEqual(
+            module.load_resume_details(str(self.tmp_path / "missing.json")),
+            ([], set(), set()),
+        )
+
+    def test_job_has_completed_detail_aligns_by_job_id_then_link(self):
+        module = self.module
+        self.assertTrue(
+            module.job_has_completed_detail({"job_id": "a"}, {"a"}, set()),
+        )
+        self.assertTrue(
+            module.job_has_completed_detail(
+                {"job_link": "https://x/b"}, set(), {"https://x/b"},
+            ),
+        )
+        self.assertFalse(
+            module.job_has_completed_detail(
+                {"job_id": "z", "job_link": "https://x/z"},
+                {"a"}, {"https://x/b"},
+            ),
+        )
+
+    def test_release_cdp_page_closes_connection_even_if_target_close_raises(self):
+        module = self.module
+
+        class WeirdCDPError(Exception):
+            """假 CDP 抛出的、不在已知传输异常元组里的清理异常。"""
+
+        cdp = mock.Mock()
+        cdp.send.side_effect = WeirdCDPError("target close exploded")
+        # 不应外抛；连接关闭仍必须执行
+        module.release_cdp_page(cdp, "t1")
+        cdp.close.assert_called_once_with()
+        self.assertTrue(
+            any(call.args[0] == "Target.closeTarget" for call in cdp.send.call_args_list),
+        )
+
+        # 连接自身 close 抛错也不外抛
+        cdp2 = mock.Mock()
+        cdp2.close.side_effect = TimeoutError("ws close reset")
+        module.release_cdp_page(cdp2, "t2")
+        cdp2.close.assert_called_once_with()
+
+    def test_create_page_session_closes_half_created_target_on_failure(self):
+        module = self.module
+        cdp = mock.Mock()
+
+        def send(method, params=None, sid=None):
+            if method == "Target.createTarget":
+                return {"result": {"targetId": "tX"}}
+            if method == "Target.attachToTarget":
+                raise TimeoutError("attach failed")
+            return {"result": {}}
+
+        cdp.send.side_effect = send
+        with self.assertRaises(TimeoutError):
+            module.create_page_session(cdp)
+        close_calls = [
+            call for call in cdp.send.call_args_list
+            if call.args[0] == "Target.closeTarget"
+        ]
+        self.assertEqual(len(close_calls), 1)
+        self.assertEqual(close_calls[0].args[1], {"targetId": "tX"})
+
+    # ----- CLI 端到端：main 在登录墙时干净退出且保留详情（A3 进程级） -----
+
+    def test_main_detail_login_abort_exits_1_and_preserves_file(self):
+        module = self.module
+        list_path = self.tmp_path / "jobs.json"
+        detail_path = self.tmp_path / "details.json"
+        jobs = self._jobs(["d1", "d2"])
+        list_path.write_text(
+            json.dumps({"keyword": "Java", "city": "上海", "jobs": jobs}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        factory = ScriptedDetailCDPFactory([("d1", "ok"), ("d2", "login")])
+        argv = [
+            "boss_cdp_raw.py",
+            "--input", str(list_path),
+            "--detail-output", str(detail_path),
+        ]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(module, "require_runtime_dependencies", return_value=True), \
+                mock.patch.object(module, "CDPSession", side_effect=factory), \
+                mock.patch("time.sleep", lambda s: None), \
+                mock.patch.object(module, "random", random.Random(7)), \
+                redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as exit_ctx:
+                module.main()
+
+        self.assertEqual(exit_ctx.exception.code, 1)
+        text = output.getvalue()
+        self.assertIn("登录", text)
+        self.assertIn("job_id", text)
+        with open(detail_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([d["job_id"] for d in saved], ["d1"])
+        self.assertEqual([c.job_id for c in factory.created], ["d1", "d2"])
+        for cdp in factory.created:
+            self.assertEqual(cdp.close_calls, 1)
+            self.assertEqual(len(cdp.target_close_params), 1)
 
 
 if __name__ == "__main__":

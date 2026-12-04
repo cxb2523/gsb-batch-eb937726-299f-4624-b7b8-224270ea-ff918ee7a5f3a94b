@@ -483,36 +483,104 @@ def create_page_session(cdp, background=True):
     pages from rendering reliably. Register the existing visibility override
     before callers navigate. Interactive callers such as the login flow must
     opt into a foreground target explicitly.
+
+    建 target / attach 中途失败时尽量关掉已创建的半成品 target，避免
+    CDP 抖动留下残留临时标签页；清理失败不掩盖原始异常。
     """
-    target = cdp.send(
-        "Target.createTarget",
-        {"url": "about:blank", "background": background},
-    )
-    target_id = target["result"]["targetId"]
-    attached = cdp.send(
-        "Target.attachToTarget",
-        {"targetId": target_id, "flatten": True},
-    )
-    session_id = attached["result"]["sessionId"]
-    if background:
-        # 焦点仿真：让后台标签页在页面看来是「可见且有焦点」的
-        # （document.hidden=false / visibilityState=visible / hasFocus=true）。
-        # BOSS 搜索页的无限滚动加载会被真实的后台状态挡住，页面不发下一页请求；
-        # 仿真不激活窗口、不抢用户前台焦点（区别于 Target.activateTarget）。
-        try:
+    target_id = None
+    try:
+        target = cdp.send(
+            "Target.createTarget",
+            {"url": "about:blank", "background": background},
+        )
+        target_id = target["result"]["targetId"]
+        attached = cdp.send(
+            "Target.attachToTarget",
+            {"targetId": target_id, "flatten": True},
+        )
+        session_id = attached["result"]["sessionId"]
+        if background:
+            # 焦点仿真：让后台标签页在页面看来是「可见且有焦点」的
+            # （document.hidden=false / visibilityState=visible / hasFocus=true）。
+            # BOSS 搜索页的无限滚动加载会被真实的后台状态挡住，页面不发下一页请求；
+            # 仿真不激活窗口、不抢用户前台焦点（区别于 Target.activateTarget）。
+            try:
+                cdp.send(
+                    "Emulation.setFocusEmulationEnabled",
+                    {"enabled": True},
+                    session_id,
+                )
+            except cdp_cleanup_exceptions() as e:
+                log.debug("setFocusEmulationEnabled 失败，回退仅 JS 可见性覆盖: %s", e, exc_info=True)
             cdp.send(
-                "Emulation.setFocusEmulationEnabled",
-                {"enabled": True},
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": BACKGROUND_VISIBILITY_SCRIPT},
                 session_id,
             )
-        except (websocket.WebSocketException, TimeoutError):
-            log.debug("setFocusEmulationEnabled 失败，回退仅 JS 可见性覆盖", exc_info=True)
-        cdp.send(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {"source": BACKGROUND_VISIBILITY_SCRIPT},
-            session_id,
-        )
-    return target_id, session_id
+        return target_id, session_id
+    except Exception:
+        if target_id is not None:
+            close_cdp_target(cdp, target_id)
+        raise
+
+
+def cdp_cleanup_exceptions():
+    """清理 CDP 资源时容忍的具体异常类型元组。
+
+    CDP 连接抖动时，``Target.closeTarget`` / ``ws.close`` 自身也可能抛传输
+    异常；清理路径必须吞掉这些具体异常（仅记 debug 日志），保证：
+    1. 一个资源释放失败不阻断另一个资源释放（target 与连接都要释放）；
+    2. 清理异常不掩盖触发清理的原始异常；
+    3. 不跳过之后的结果落盘。
+    websocket 为惰性加载，测试环境可能是 mock 模块（其 WebSocketException
+    不是异常类），因此仅在它确为异常类时补入。
+    """
+    exc_types = [TimeoutError, OSError, RuntimeError, KeyError, ValueError]
+    ws_module = globals().get("websocket")
+    ws_exc = getattr(ws_module, "WebSocketException", None)
+    if isinstance(ws_exc, type) and issubclass(ws_exc, BaseException):
+        exc_types.append(ws_exc)
+    return tuple(exc_types)
+
+
+def close_cdp_target(cdp, target_id):
+    """Best-effort 关闭一个 CDP target，任何清理异常都不外抛。
+
+    清理是异常/中断路径的最后一步：这里吞掉所有 ``Exception``（仅记 debug
+    日志），确保 closeTarget 自身抖动不会跳过后续的连接关闭、不会掩盖
+    触发清理的原始异常。
+    """
+    if cdp is None or not target_id:
+        return False
+    try:
+        cdp.send("Target.closeTarget", {"targetId": target_id})
+        return True
+    except Exception as exc:  # noqa: BLE001 - 清理路径必须 best-effort 不抛
+        log.debug("关闭 CDP target %s 失败（已忽略）: %s", target_id, exc, exc_info=True)
+        return False
+
+
+def close_cdp_connection(cdp):
+    """Best-effort 关闭 CDP WebSocket 连接，任何清理异常都不外抛。"""
+    if cdp is None:
+        return
+    close = getattr(cdp, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception as exc:  # noqa: BLE001 - 清理路径必须 best-effort 不抛
+        log.debug("关闭 CDP 连接失败（已忽略）: %s", exc, exc_info=True)
+
+
+def release_cdp_page(cdp, target_id):
+    """释放一个页面 target 及其所属 CDP 连接（详情页每个岗位一套）。
+
+    顺序与既有手动清理一致：先关 target 再关 WebSocket；两步互相独立，
+    target 关闭失败（helper 内已吞掉）仍会执行连接关闭。
+    """
+    close_cdp_target(cdp, target_id)
+    close_cdp_connection(cdp)
 
 
 # ============================================================
@@ -715,6 +783,17 @@ class DetailExtractionError(ValueError):
 
 class DetailLoginRequiredError(DetailExtractionError):
     """The detail page is truncated because the BOSS session is not logged in."""
+
+
+class DetailLoginAbortError(RuntimeError):
+    """Detail scraping must terminate at a login wall.
+
+    Raised by ``scrape_details`` after the current page's target/CDP session
+    has been released and the canonical detail snapshot (including every
+    previously completed detail) has been atomically persisted. It is a
+    ``RuntimeError`` subclass so existing callers/tests matching
+    ``RuntimeError("login expired")`` keep working.
+    """
 
 
 EXTRACT_DETAIL_JS = """
@@ -1851,7 +1930,27 @@ def scrape_list(keyword, city_input, max_pages, filters, output_path,
         print(f"筛选: {' | '.join(filter_desc)}")
     print()
 
-    tid, sid = create_page_session(cdp)
+    # 本轮唯一的规范去重结果：all_jobs 按 job_link/title 去重后累积。
+    # 每页增量写与结束前最终写都走 persist_list_snapshot()，传入同一份
+    # all_jobs、同一个 flush_jobs，保证两条写入路径的去重结果完全一致。
+    def persist_list_snapshot():
+        flush_jobs(output_path, {
+            "keyword": keyword,
+            "city": city_name,
+            "filters": filters,
+            "filter_desc": filter_desc,
+            "scraped_at": datetime.now().isoformat(),
+        }, all_jobs)
+
+    tid = None
+    sid = None
+    try:
+        tid, sid = create_page_session(cdp)
+    except Exception:
+        # create_page_session 内部已尝试关闭半成品 target；这里再确保
+        # 本轮 CDP 连接释放，然后把异常交给 main/调用方处理。
+        close_cdp_connection(cdp)
+        raise
 
     def human_scroll(cdp, sid, to_bottom=False):
         """模拟人类滚动: 随机次数、随机距离、随机停顿，偶尔回滚一点。
@@ -1992,15 +2091,10 @@ def scrape_list(keyword, city_input, max_pages, filters, output_path,
 
             print(f"  本页 {len(jobs)} 条, 新增 {new}, 累计 {len(all_jobs)}")
 
-            # 每页抓完就写入文件，异常退出也能保留
+            # 每页抓完就写入文件：与最终写入共用 persist_list_snapshot()
+            # （同一份 all_jobs 去重结果 + 原子替换），异常退出也能保留
             if output_path:
-                flush_jobs(output_path, {
-                    "keyword": keyword,
-                    "city": city_name,
-                    "filters": filters,
-                    "filter_desc": filter_desc,
-                    "scraped_at": datetime.now().isoformat(),
-                }, all_jobs)
+                persist_list_snapshot()
 
             if reached_end:
                 print("  已到最后一页（hasMore=false），提前结束\n")
@@ -2012,29 +2106,28 @@ def scrape_list(keyword, city_input, max_pages, filters, output_path,
                 time.sleep(d)
 
     except KeyboardInterrupt:
-        print("\n中断")
+        # KeyboardInterrupt 同样走下面的统一收尾与最终落盘：已打印的岗位
+        # 此前每页都已原子增量写入，这里只提示进度已保住。
+        print("\n中断：已停止翻页，本轮已抓页面均已落盘")
     except CDP_TRANSIENT_EXCEPTIONS as e:
         # CDP 传输层瞬态异常：优雅停止并保留已抓数据（每页已增量写盘），不裸崩（#78）
         print(f"\n⚠️ CDP 连接异常，已停止抓取: {e}")
     except RuntimeError as e:
         print(f"\n⚠️ {e}")
     finally:
-        cdp.send("Target.closeTarget", {"targetId": tid})
-        cdp.close()
+        # 统一 best-effort 释放本轮创建的 target 与 CDP 连接：
+        # closeTarget 抖动也不会跳过 ws.close，清理异常不会掩盖原始异常、
+        # 也不会阻断下面的最终写入（验收 A2）。
+        release_cdp_page(cdp, tid)
 
     print(f"\n{'='*60}")
     new_total = len([j for j in all_jobs if j.get('is_new')])
     print(f"完成: {len(all_jobs)} 条,其中新增 {new_total} 条(🆕)")
 
     if all_jobs:
-        # 最终写入（含时间戳更新）
-        flush_jobs(output_path, {
-            "keyword": keyword,
-            "city": city_name,
-            "filters": filters,
-            "filter_desc": filter_desc,
-            "scraped_at": datetime.now().isoformat(),
-        }, all_jobs)
+        # 最终写入（含时间戳更新）：与每页增量同一个 persist_list_snapshot、
+        # 同一份 all_jobs 去重结果，不另算一套去重。
+        persist_list_snapshot()
         print(f"已保存: {output_path}")
 
         # CSV 导出
@@ -2080,124 +2173,243 @@ def build_detail_record(job, extracted):
     }
 
 
+def detail_record_has_valid_jd(record):
+    """已有详情记录是否包含可用 JD（非空正文）。
+
+    本脚本只把通过 ``extract_detail_fields`` 校验的 JD 写入详情文件
+    （登录墙/导航页/过短正文都会被拒绝或中止），所以文件里的记录要么
+    有合格 JD，要么是外部构造的续跑种子；空 JD / 缺 ``jd`` 视为未完成，
+    重跑时仍需抓取。
+    """
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get("jd"), str)
+        and bool(record["jd"].strip())
+    )
+
+
+def load_resume_details(output_path):
+    """读取详情输出文件，返回 ``(已有详情列表, 已完成 job_id 集合, 已完成 link 集合)``。
+
+    详情文件可能是裸列表，也可能是 ``{"details": [...]}`` /
+    ``{"jobs": [...]}`` 结构（与 :func:`merge_details` 的兼容范围一致）。
+    文件缺失或 JSON 损坏时返回空结果，不阻断本轮抓取——原子写入保证
+    本脚本不会产出半截 JSON；外部损坏文件只记录 warning。
+    """
+    empty = [], set(), set()
+    if not output_path:
+        return empty
+    path = os.path.expanduser(output_path)
+    if not os.path.isfile(path):
+        return empty
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        log.warning(f"无法读取已有详情文件 {path}: {exc}；本轮从空结果开始")
+        return empty
+
+    if isinstance(data, list):
+        details = data
+    elif isinstance(data, dict):
+        details = data.get("details") or data.get("jobs") or []
+    else:
+        details = []
+    if not isinstance(details, list):
+        details = []
+
+    done_ids, done_links = set(), set()
+    for record in details:
+        if not detail_record_has_valid_jd(record):
+            continue
+        job_id = str(record.get("job_id") or "").strip()
+        if job_id:
+            done_ids.add(job_id)
+        link = record.get("job_link") or record.get("link") or ""
+        if isinstance(link, str) and link.strip():
+            done_links.add(link.strip())
+    return details, done_ids, done_links
+
+
+def job_has_completed_detail(job, done_ids, done_links):
+    """判断列表岗位是否已有有效详情：主按 job_id 对齐，job_link 兜底。"""
+    job_id = str(job.get("job_id") or "").strip()
+    if job_id and job_id in done_ids:
+        return True
+    link = job.get("job_link") or ""
+    if isinstance(link, str) and link.strip() and link.strip() in done_links:
+        return True
+    return False
+
+
 def scrape_details(list_data, max_details=None, output_path=None,
                    cdp_port=DEFAULT_CDP_PORT, fmt="json"):
-    jobs = list_data.get("jobs", [])
+    jobs = list_data.get("jobs", []) if isinstance(list_data, dict) else []
     if max_details:
         jobs = jobs[:max_details]
     if not output_path:
         output_path = default_output_path("details")
 
     print(f"\n=== 抓取岗位详情 ({len(jobs)} 个) ===\n")
-    results = []
+
+    # 断点续抓：加载同一输出文件中上一轮已落盘的详情，与列表按 job_id 对齐。
+    # existing_details 是合并基准；canonical_details() 用 merge_details_from_lists
+    # 按 job_id 去重（新记录覆盖旧记录），每页增量写、异常终止写、最终写
+    # 都调用同一个 canonical 结果——与列表侧「增量与最终同一去重结果」一致。
+    existing_details, done_ids, done_links = load_resume_details(output_path)
+    new_details = []
+    if done_ids or done_links:
+        print(
+            f"📌 已加载历史详情 {len(existing_details)} 条，"
+            f"{len(done_ids | done_links)} 个岗位已有有效 JD，重跑将跳过这些岗位"
+        )
+
+    def canonical_details():
+        return merge_details_from_lists(existing_details, new_details)
+
+    def save_details_snapshot():
+        """正常路径的全量原子落盘（含历史 + 本轮去重结果）。"""
+        if not output_path:
+            return
+        _atomic_write_json(output_path, canonical_details())
+
+    def save_details_on_abort():
+        """异常/登录墙终止时的收尾落盘，保住已有成果。
+
+        有可保留记录（历史详情或本轮新完成）时一定原子重写 canonical
+        快照；若快照为空且文件原本不存在，则不创建空文件，保留
+        「登录墙挡住首个岗位、此前没有任何完成详情」时不写文件的旧语义。
+        """
+        if not output_path:
+            return
+        snapshot = canonical_details()
+        if snapshot or os.path.exists(os.path.expanduser(output_path)):
+            _atomic_write_json(output_path, snapshot)
+
     seen_links = set()
+    completed_normally = False
+    try:
+        for idx, job in enumerate(jobs):
+            link = job.get("job_link", "")
+            title = job.get("title", "")
+            company = job.get("boss_name", "")
+            if not link:
+                continue
 
-    for idx, job in enumerate(jobs):
-        link = job.get("job_link", "")
-        title = job.get("title", "")
-        company = job.get("boss_name", "")
-        if not link:
-            continue
+            # 按 link 去重（同一轮列表内的重复岗位）
+            if link in seen_links:
+                print(f"[{idx+1}/{len(jobs)}] 跳过重复: {company} - {title}")
+                continue
+            seen_links.add(link)
 
-        # 按 link 去重
-        if link in seen_links:
-            print(f"[{idx+1}/{len(jobs)}] 跳过重复: {company} - {title}")
-            continue
-        seen_links.add(link)
+            # 登录墙终止后重跑：已有有效 JD 的岗位不再打开详情页（验收 A5）
+            if job_has_completed_detail(job, done_ids, done_links):
+                print(f"[{idx+1}/{len(jobs)}] 已有有效 JD，跳过重复抓取: {company} - {title}")
+                continue
 
-        t0 = time.time()
-        print(f"[{idx+1}/{len(jobs)}] {company} - {title}")
+            t0 = time.time()
+            print(f"[{idx+1}/{len(jobs)}] {company} - {title}")
 
-        incr_request()
+            incr_request()
 
-        # 每个详情页用新 session 避免检测；自动化 target 默认后台创建。
-        ws = CDPSession(cdp_port)
-        tid, sid = create_page_session(ws)
+            # 每个详情页用独立 CDP 连接 + 独立 target（避免检测）；
+            # ws/tid 由内层 finally 在成功 / 无效页跳过 / 登录墙终止 /
+            # CDP 抖动等所有路径上统一释放，且清理异常不外抛（验收 A4）。
+            ws = None
+            tid = None
+            try:
+                ws = CDPSession(cdp_port)
+                tid, sid = create_page_session(ws)
 
-        detail_url = build_detail_url(job)
-        ws.send("Page.navigate", {"url": detail_url}, sid)
-        print(f"  加载页面...")
-        time.sleep(random.uniform(5, 10))
+                detail_url = build_detail_url(job)
+                ws.send("Page.navigate", {"url": detail_url}, sid)
+                print(f"  加载页面...")
+                time.sleep(random.uniform(5, 10))
 
-        # 模拟人类阅读详情页的滚动行为
-        scroll_count = random.randint(3, 7)
-        print(f"  模拟滚动 ({scroll_count} 次)...")
-        for i in range(scroll_count):
-            if random.random() < 0.12:
-                # 偶尔往上回滚（回看内容）
-                delta = -random.randint(80, 200)
-            else:
-                delta = random.randint(200, 600)
-            ws.eval_js(f"window.scrollBy(0,{delta})", sid)
-            # 有时快滚，有时停下来"阅读"
-            if random.random() < 0.35:
-                time.sleep(random.uniform(2.0, 5.0))
-            else:
-                time.sleep(random.uniform(0.8, 1.8))
+                # 模拟人类阅读详情页的滚动行为
+                scroll_count = random.randint(3, 7)
+                print(f"  模拟滚动 ({scroll_count} 次)...")
+                for i in range(scroll_count):
+                    if random.random() < 0.12:
+                        # 偶尔往上回滚（回看内容）
+                        delta = -random.randint(80, 200)
+                    else:
+                        delta = random.randint(200, 600)
+                    ws.eval_js(f"window.scrollBy(0,{delta})", sid)
+                    # 有时快滚，有时停下来"阅读"
+                    if random.random() < 0.35:
+                        time.sleep(random.uniform(2.0, 5.0))
+                    else:
+                        time.sleep(random.uniform(0.8, 1.8))
 
-        # 偶尔模拟鼠标移动
-        if random.random() < 0.5:
-            ws.send("Input.dispatchMouseEvent", {
-                "type": "mouseMoved",
-                "x": random.randint(200, 800),
-                "y": random.randint(200, 600)
-            }, sid)
-            time.sleep(random.uniform(0.5, 1.5))
+                # 偶尔模拟鼠标移动
+                if random.random() < 0.5:
+                    ws.send("Input.dispatchMouseEvent", {
+                        "type": "mouseMoved",
+                        "x": random.randint(200, 800),
+                        "y": random.randint(200, 600)
+                    }, sid)
+                    time.sleep(random.uniform(0.5, 1.5))
 
-        print(f"  提取 JD...")
-        val = ws.eval_js(EXTRACT_DETAIL_JS, sid)
-        try:
-            d = json.loads(val) if isinstance(val, str) else {"jd": "", "tags": []}
-        except (json.JSONDecodeError, ValueError, TypeError):
-            d = {"jd": "", "tags": []}
+                print(f"  提取 JD...")
+                val = ws.eval_js(EXTRACT_DETAIL_JS, sid)
+                try:
+                    d = json.loads(val) if isinstance(val, str) else {"jd": "", "tags": []}
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    d = {"jd": "", "tags": []}
 
-        try:
-            fields = extract_detail_fields(d)
-            d["jd"] = fields["jd"]
-            d["boss_active_status"] = resolve_boss_active_status(
-                list_status=job.get("boss_active_status", ""),
-                detail_status=fields["boss_active_status"],
-            )
-        except DetailLoginRequiredError as exc:
-            ws.send("Target.closeTarget", {"targetId": tid})
-            ws.close()
-            raise RuntimeError(
-                "BOSS detail login expired; stopped before writing truncated JD data"
-            ) from exc
-        except DetailExtractionError as exc:
-            print(f"  跳过无效详情页: {exc}")
-            ws.send("Target.closeTarget", {"targetId": tid})
-            ws.close()
-            continue
+                try:
+                    fields = extract_detail_fields(d)
+                    d["jd"] = fields["jd"]
+                    d["boss_active_status"] = resolve_boss_active_status(
+                        list_status=job.get("boss_active_status", ""),
+                        detail_status=fields["boss_active_status"],
+                    )
+                except DetailLoginRequiredError as exc:
+                    # 登录墙：本页资源由内层 finally 统一释放；抛专用中止异常，
+                    # 外层 finally 会先把 canonical 详情落盘再向上传播（验收 A3）。
+                    raise DetailLoginAbortError(
+                        "BOSS detail login expired; stopped before writing truncated JD data"
+                    ) from exc
+                except DetailExtractionError as exc:
+                    print(f"  跳过无效详情页: {exc}")
+                    continue
 
-        detail = build_detail_record(job, d)
-        results.append(detail)
+                detail = build_detail_record(job, d)
+                new_details.append(detail)
 
-        if d.get("tags"):
-            print(f"  技能: {', '.join(d['tags'])}")
-        if d.get("boss_active_status"):
-            print(f"  活跃: {d['boss_active_status']}")
-        print(f"  JD: {len(d.get('jd',''))} 字 ({time.time()-t0:.0f}s)")
+                if d.get("tags"):
+                    print(f"  技能: {', '.join(d['tags'])}")
+                if d.get("boss_active_status"):
+                    print(f"  活跃: {d['boss_active_status']}")
+                print(f"  JD: {len(d.get('jd',''))} 字 ({time.time()-t0:.0f}s)")
 
-        # 每抓完一个详情就写入，异常退出也能保留
-        if output_path:
-            _atomic_write_json(output_path, results)
+                # 每抓完一个详情就用同一份 canonical 结果增量落盘，异常退出也能保留
+                save_details_snapshot()
 
-        ws.send("Target.closeTarget", {"targetId": tid})
-        ws.close()
-        # 详情页间隔加大，随机 10-25 秒
-        gap = random.uniform(10, 25)
-        print(f"  等待 {gap:.0f}s 后抓下一个...\n")
-        time.sleep(gap)
+                # 详情页间隔加大，随机 10-25 秒
+                gap = random.uniform(10, 25)
+                print(f"  等待 {gap:.0f}s 后抓下一个...\n")
+                time.sleep(gap)
+            finally:
+                release_cdp_page(ws, tid)
 
-    # 最终保存（dirname 为空时回退到当前目录，与循环内/其它写文件处保持一致）
-    _atomic_write_json(output_path, results)
+        completed_normally = True
+    finally:
+        # 正常走完 → 最终写入（与每页增量同一 canonical 结果）；
+        # 任何异常/登录墙终止 → 先做保住已有成果的收尾落盘，再让异常传播。
+        if completed_normally:
+            save_details_snapshot()
+        else:
+            save_details_on_abort()
+
+    final_details = canonical_details()
     print(f"\n详情已保存: {output_path}")
 
     if fmt == "csv":
         csv_path = output_path.rsplit(".", 1)[0] + ".csv"
-        write_detail_csv(csv_path, results)
-    return results
+        write_detail_csv(csv_path, final_details)
+    return final_details
 
 
 # ============================================================
@@ -3165,10 +3377,27 @@ def main():
     # 抓详情
     details = None
     if args.detail and list_data.get("jobs"):
-        details = scrape_details(
-            list_data, args.max_details, args.detail_output,
-            cdp_port=args.cdp_port, fmt=args.format,
-        )
+        try:
+            details = scrape_details(
+                list_data, args.max_details, args.detail_output,
+                cdp_port=args.cdp_port, fmt=args.format,
+            )
+        except DetailLoginAbortError as e:
+            # 登录墙终止：scrape_details 已原子保住此前全部已完成详情，
+            # 每个详情页的 target/连接也已释放。这里干净退出（不打 traceback），
+            # 且不触发 --close-chrome（保留专用浏览器登录态，与既有策略一致）。
+            print(f"\n❌ {e}")
+            print("   已完成的详情已保留在输出文件中。请在专用 Chrome 中重新登录 zhipin.com，")
+            print("   然后重跑同一命令：已有有效 JD 的岗位会按 job_id 自动跳过，不会重复抓取。")
+            sys.exit(1)
+        except CDP_TRANSIENT_EXCEPTIONS as e:
+            # CDP 抖动导致详情链路中断：已完成详情同样已落盘、资源已释放
+            print(f"\n❌ 详情抓取遇到 CDP 连接异常，已保存已完成详情: {e}")
+            print("   重跑同一命令即可按 job_id 续抓尚未完成的岗位。")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print("\n中断：已完成详情均已落盘，重跑将按 job_id 跳过已有有效 JD 的岗位")
+            sys.exit(130)
         # 若处于合并流程，把旧详情并入本次抓取结果并重新落盘，保证 --merge 后详情不丢失
         if merged_details and args.detail_output:
             details = merge_details_from_lists(merged_details, details)
