@@ -1811,6 +1811,7 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
         ssl_bypassed = False
         challenge_html = None
         challenge_status = None
+        challenge_load_seconds = None  # real browser load time for a solved challenge
         for attempt in range(3):  # 1 primary + 2 retries
             try:
                 # stream=True: headers first, the body only when something reads
@@ -1899,7 +1900,13 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
                     if _is_challenge_response(resp):
                         result['cf_challenge'] = True
                         if challenge_browser is not None:
-                            _ch_html, _ch_status, _ch_err = challenge_browser.fetch(url)
+                            # fetch() returns a ChallengeFetchResult: the usual
+                            # (html, status, error) triple plus the owner-thread
+                            # load duration. The browser already recorded that
+                            # duration into the shared latency throttle.
+                            _ch_res = challenge_browser.fetch(url)
+                            _ch_html, _ch_status, _ch_err = _ch_res[0], _ch_res[1], _ch_res[2]
+                            challenge_load_seconds = getattr(_ch_res, 'load_seconds', None)
                             if _ch_html and not _ch_err:
                                 challenge_html = _ch_html
                                 challenge_status = _ch_status or 200
@@ -1945,6 +1952,14 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
             result['issues'].append('SSL certificate verification failed (incomplete chain / untrusted cert), crawled with verification disabled; fix the cert chain')
         result['status_code'] = challenge_status if challenge_html else resp.status_code
         result['response_time'] = round(resp.elapsed.total_seconds(), 2)
+        if challenge_html and challenge_load_seconds is not None:
+            # The probe was the fast 403 interstitial; the real page time is the
+            # browser load (only when the challenge was actually solved). The
+            # browser already fed this sample to the shared throttle, so mark
+            # the row to skip the app-level record (and show the real load time
+            # in the report's response-time column).
+            result['response_time'] = round(float(challenge_load_seconds), 2)
+            result['_latency_recorded'] = True
         result['content_type'] = resp.headers.get('Content-Type', '')[:50]
         result['last_modified'] = resp.headers.get('Last-Modified', '')[:60]
 
@@ -2103,12 +2118,20 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
             result['cf_challenge'] = True
             _ch_err = None
             if challenge_browser is not None:
-                _ch_html, _ch_status, _ch_err = challenge_browser.fetch(url)
+                _ch_res = challenge_browser.fetch(url)
+                _ch_html, _ch_status, _ch_err = _ch_res[0], _ch_res[1], _ch_res[2]
+                _ch_seconds = getattr(_ch_res, 'load_seconds', None)
                 if _ch_html and not _ch_err and not _is_challenge_2xx(_ch_status or 200, _ch_html):
                     challenge_html = _ch_html
                     raw_html = _ch_html[:5_000_000]
                     result['status_code'] = _ch_status or 200
                     result['challenge_solved'] = True
+                    if _ch_seconds is not None:
+                        # Same accounting as the 403 path: the browser owner
+                        # thread already recorded this load into the shared
+                        # throttle; do not sample the fast 202/200 probe time.
+                        result['response_time'] = round(float(_ch_seconds), 2)
+                        result['_latency_recorded'] = True
                     # Past the check the server can still answer 404 or 500.
                     if result['status_code'] >= 400:
                         result['error'] = f"HTTP {result['status_code']}"
@@ -4423,9 +4446,18 @@ def crawl_site():
                         session.headers.pop(_h, None)
                 yield f"data: {json.dumps({'type': 'info', 'msg': f'Crawling as: {_ua[:70]}'})}\n\n"
 
+        # The ONE latency throttle for this whole crawl. The worker host gate
+        # below reads its gaps, the requests path feeds it response times, and
+        # the ChallengeBrowser shares this exact instance so browser page loads
+        # count toward the same per-host estimates and pace from the same gap.
+        # Created here (before the browser) so it can be injected.
+        latency_throttle = crawl_throttle.LatencyThrottle(enabled=auto_throttle)
+
         # Headed-browser fallback for bot challenges. Constructed eagerly but
         # launches lazily on the first challenge, so a normal crawl never pays
         # for it. Runs on its own virtual display — no window is ever shown.
+        # Its serial queue paces loads with max(user delay floor, throttle
+        # gap): one combined budget, never added on top of the worker wait.
         challenge_browser = None
         if solve_challenges:
             try:
@@ -4433,6 +4465,8 @@ def crawl_site():
                 challenge_browser = ChallengeBrowser(
                     user_agent=crawl_ua,
                     delay=max(crawl_delay, 2.0),
+                    throttle=latency_throttle,
+                    delay_provider=lambda: (ACTIVE_CRAWL_RULES.get(crawl_id) or {}).get('crawl_delay'),
                 )
             except Exception as e:
                 app.logger.warning(f"[crawler] challenge browser unavailable: {e}")
@@ -4538,9 +4572,8 @@ def crawl_site():
         host_lock = threading.Lock()
         host_backoff = {}      # host → multiplier for adaptive slow-down on 429/403/503
         host_pause_until = {}  # host → epoch-seconds to halt ALL workers for this host
-        # Latency-aware pacing: a host that answers slowly without ever sending
-        # a 429/503 gets its requests spaced out, and released when it recovers.
-        latency_throttle = crawl_throttle.LatencyThrottle(enabled=auto_throttle)
+        # latency_throttle was created earlier in generate() and is shared with
+        # the ChallengeBrowser instance (same per-host state for both paths).
         url_retry_count = {}   # url → times requeued after a 429 that outlasted its retries
 
         def _wait_host_turn(u):
@@ -4608,8 +4641,13 @@ def crawl_site():
                     if cur > 1.0:
                         host_backoff[host] = max(1.0, cur * 0.8)
                     # A healthy response also tells the latency throttle how
-                    # quickly this host is answering.
-                    if 200 <= status < 400:
+                    # quickly this host is answering. Pages solved through the
+                    # ChallengeBrowser already fed their REAL browser load time
+                    # into the same throttle from the browser owner thread (the
+                    # initial 403/202 probe returns at once and would badly
+                    # understate the latency); _latency_recorded marks those so
+                    # they are not sampled a second time with the probe time.
+                    if 200 <= status < 400 and not page_data.get('_latency_recorded'):
                         latency_throttle.record(host, page_data.get('response_time'))
 
         def _fetch_job(url, depth):
@@ -4676,7 +4714,11 @@ def crawl_site():
                             }
 
                         # A host that turned slow (or recovered) since the last result.
+                        # These ride the same speed_adjusted progress channel as the
+                        # 429/503/WAF slow-downs (the UI toasts them) and are also
+                        # written to the server log.
                         for _note in latency_throttle.pop_notices():
+                            app.logger.info(f"[crawler] latency throttle: {_note}")
                             yield f"data: {json.dumps({'type': 'speed_adjusted', 'reason': _note})}\n\n"
 
                         # Count adaptive signal for surfacing a speed notice
@@ -4846,6 +4888,14 @@ def crawl_site():
                 if _state2.get('finalize'):
                     break
                 yield f"data: {json.dumps({'type': 'crawl_resumed', 'new_max': _current_max(), 'queued': len(queue)})}\n\n"
+
+            # The result loop pops notices after every completed job (each
+            # record happens before its future resolves), but drain once more
+            # after the pool closes so a slow/recovery transition notice can
+            # never be stranded unreported at the end of a crawl.
+            for _note in latency_throttle.pop_notices():
+                app.logger.info(f"[crawler] latency throttle: {_note}")
+                yield f"data: {json.dumps({'type': 'speed_adjusted', 'reason': _note})}\n\n"
 
         except GeneratorExit:
             # Re-enqueue any in-flight URLs so resume picks them up. URL stays

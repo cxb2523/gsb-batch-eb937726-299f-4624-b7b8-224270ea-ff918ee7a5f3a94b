@@ -36,6 +36,7 @@ The browser is started lazily on the first fetch, so a crawl that never hits a
 challenge never pays the launch cost.
 """
 
+import logging
 import os
 import queue as _queue
 import re
@@ -44,6 +45,9 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from urllib.parse import urlparse
+
+_log = logging.getLogger(__name__)
 
 _CHALLENGE_TITLE = re.compile(r"just a moment|attention required|checking your browser|verifying you are human|one moment, please", re.I)
 
@@ -124,19 +128,52 @@ def is_challenge_2xx(status_code, body):
     return bool(_CHALLENGE_2XX.search((body or '')[:20000]))
 
 
+class ChallengeFetchResult(tuple):
+    """The usual ``(html, status, error)`` triple plus the measured duration
+    (seconds) of the actual browser page load on the owner thread.
+
+    It is a tuple subclass, so every existing ``html, status, error =
+    browser.fetch(url)`` unpacking keeps working; callers that want the real
+    load time read ``load_seconds``.
+    """
+
+    def __new__(cls, html, status, error, load_seconds=0.0):
+        obj = tuple.__new__(cls, (html, status, error))
+        obj.load_seconds = float(load_seconds or 0.0)
+        return obj
+
+
 class ChallengeBrowser:
     """A headed browser on a private display, serialised and rate limited.
 
     ``fetch()`` is safe to call from any thread. Calls are queued and executed
-    one at a time on the owner thread, with ``delay`` seconds enforced between
-    consecutive page loads.
+    one at a time on the owner thread, with a minimum gap enforced between
+    consecutive loads to the same host.
+
+    Pacing is shared with the crawl's ``LatencyThrottle`` when one is injected:
+    the gap for a host is ``max(user delay floor, throttle.gap(host))`` -- one
+    combined budget, never the sum of the browser queue wait and the worker
+    host-gate wait (which would double the interval against a slow host). Every
+    healthy browser load also feeds its real duration back into that same
+    throttle, so a host whose slow pages are only reachable through the browser
+    is paced from observed browser latency too.
     """
 
     _SENTINEL = object()
 
-    def __init__(self, user_agent=None, delay=3.0, launch_timeout=90, settle_timeout=30):
+    def __init__(self, user_agent=None, delay=3.0, launch_timeout=90, settle_timeout=30,
+                 throttle=None, delay_provider=None):
         self._ua = user_agent
+        # Conservative minimum gap between browser loads (the crawl passes
+        # max(crawl_delay, 2.0): challenge hosts are fragile). Always at least
+        # the user's configured delay.
         self._delay = max(0.0, float(delay))
+        # Optional zero-arg callable returning the live user delay (the crawl
+        # slider mutates ACTIVE_CRAWL_RULES mid-crawl). Combined via max.
+        self._delay_provider = delay_provider
+        # Shared LatencyThrottle (duck-typed: gap(host) / record(host, s)).
+        # None keeps the browser's standalone fixed-delay behaviour.
+        self._throttle = throttle
         self._launch_timeout = launch_timeout
         self._settle_timeout = settle_timeout
         self._queue = _queue.Queue()
@@ -147,6 +184,13 @@ class ChallengeBrowser:
         self._closed = False
         self._thread = None
         self.pages_fetched = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     # -- lifecycle ---------------------------------------------------------
     def _start(self):
@@ -226,25 +270,129 @@ class ChallengeBrowser:
             self._teardown(ctx, browser, pw, xvfb)
             return
         self._ready.set()
-        last_fetch = 0.0
         try:
-            while True:
-                item = self._queue.get()
-                if item is self._SENTINEL:
-                    break
-                url, timeout, future = item
-                if future.cancelled():
-                    continue
-                gap = self._delay - (time.monotonic() - last_fetch)
-                if gap > 0:
-                    time.sleep(gap)
-                try:
-                    future.set_result(self._load(ctx, url, timeout))
-                except Exception as e:
-                    future.set_result(('', None, 'challenge fetch: %s' % str(e)[:160]))
-                last_fetch = time.monotonic()
+            self._serve_queue(ctx)
         finally:
             self._teardown(ctx, browser, pw, xvfb)
+
+    # -- queue / pacing / latency accounting ------------------------------
+    @staticmethod
+    def _host_of(url):
+        try:
+            return urlparse(url).netloc.lower()
+        except Exception:
+            return ''
+
+    def _delay_floor(self):
+        """Minimum gap between browser loads: the configured delay, raised to
+        the live user delay when the crawl slider changed it mid-crawl."""
+        floor = self._delay
+        if self._delay_provider is not None:
+            try:
+                live = self._delay_provider()
+                if live is not None:
+                    floor = max(floor, float(live))
+            except Exception:
+                pass
+        return max(0.0, float(floor))
+
+    def _pace_gap(self, host):
+        """Combined minimum start gap for one host's browser loads.
+
+        The user-delay floor and the latency-derived gap are combined with
+        ``max``, never added. The crawl's worker threads already pass through
+        their own per-host turn gate before the fast probe request; stacking
+        the throttle gap on top of a fixed browser delay here would space the
+        same host's requests twice as far apart as the throttle estimates.
+        """
+        gap = self._delay_floor()
+        if self._throttle is not None:
+            try:
+                gap = max(gap, float(self._throttle.gap(host) or 0.0))
+            except Exception:
+                _log.debug('throttle.gap failed for %s', host, exc_info=True)
+        return max(0.0, gap)
+
+    def _pace_wait(self, host, last_starts):
+        """Sleep so consecutive loads to ``host`` start at least ``_pace_gap``
+        apart. Timed from the previous load START, matching the worker host
+        gate's start-to-start semantics."""
+        gap = self._pace_gap(host)
+        if gap <= 0:
+            return
+        last = last_starts.get(host)
+        if last is None:
+            # First load to this host: no history yet, never wait.
+            return
+        wait = gap - (time.monotonic() - last)
+        if wait > 0:
+            time.sleep(wait)
+
+    def _record_load(self, host, seconds, result):
+        """Feed one real browser load duration into the shared throttle.
+
+        Only a healthy, usable load counts (HTML returned without an error and
+        a non-error status). A failed challenge already routes through the
+        crawl's 403/error back-off instead. Any throttle problem is swallowed:
+        pacing must never kill the browser owner thread.
+        """
+        if self._throttle is None or seconds <= 0:
+            return
+        try:
+            if getattr(self._throttle, 'enabled', True) is False:
+                return
+        except Exception:
+            pass
+        html, status, error = result[0], result[1], result[2]
+        healthy = bool(html) and not error
+        if healthy and status is not None:
+            try:
+                healthy = 200 <= int(status) < 400
+            except (TypeError, ValueError):
+                healthy = True
+        if not healthy:
+            return
+        try:
+            self._throttle.record(host, seconds)
+        except Exception:
+            _log.debug('throttle.record failed for %s', host, exc_info=True)
+
+    def _serve_queue(self, ctx):
+        """Owner-thread loop: pace each load, run it, account latency, resolve
+        the caller's future. Separated from ``_run``'s browser launch so the
+        queue/pacing logic is exercisable with an injected ``_load``."""
+        last_starts = {}
+        while True:
+            item = self._queue.get()
+            if item is self._SENTINEL:
+                break
+            url, timeout, future = item
+            if future.cancelled():
+                continue
+            host = self._host_of(url)
+            self._pace_wait(host, last_starts)
+            # Stamp the intended start (just before _load) so the next wait is
+            # measured start-to-start, exactly like the worker host gate.
+            last_starts[host] = time.monotonic()
+            started = time.monotonic()
+            try:
+                html, status, error = self._load(ctx, url, timeout)
+            except Exception as e:
+                html, status, error = ('', None, 'challenge fetch: %s' % str(e)[:160])
+            load_seconds = max(0.0, time.monotonic() - started)
+            result = ChallengeFetchResult(html, status, error, load_seconds)
+            # The browser path's latency is observed here, on the owner thread,
+            # immediately after the load -- before the next item's gap read.
+            self._record_load(host, load_seconds, result)
+            if future.cancelled():
+                continue
+            try:
+                future.set_result(result)
+            except Exception:
+                # The caller timed out and cancelled the bare Future while the
+                # load was running; the result is no longer wanted. Keep the
+                # queue loop alive for the next request.
+                _log.debug('challenge future no longer accepts a result', exc_info=True)
 
     def _load(self, ctx, url, timeout):
         """Load one URL, waiting for the interstitial to clear. Owner thread only."""
@@ -334,4 +482,13 @@ class ChallengeBrowser:
                 self._queue.put(self._SENTINEL)
             except Exception:
                 pass
-            self._thread.join(timeout=15)
+            # The owner loop reaches the sentinel as soon as its current load
+            # finishes (result delivery is guarded now, so a cancelled caller
+            # can no longer kill the loop). Wait long enough for an in-flight
+            # bounded load to drain.
+            self._thread.join(timeout=20)
+            if self._thread.is_alive():
+                # Daemon thread: it and its browser teardown die with the
+                # process; log so a stuck load is diagnosable rather than silent.
+                _log.warning('challenge browser owner thread still running after close; '
+                             'it will finish the current load and tear down')
