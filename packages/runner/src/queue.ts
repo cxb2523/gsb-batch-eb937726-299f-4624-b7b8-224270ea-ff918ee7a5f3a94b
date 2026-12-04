@@ -139,7 +139,51 @@ const activeRunIds = new Set<string>();
 // Runs aborted via run:abort whose container may not exist yet (image
 // pull in progress). executeRun checks this after the pull, before
 // starting the container — stopRun alone can't cover that window.
+//
+// Lifecycle contract (load-bearing for the retry gate): an id is added
+// when run:abort arrives for an active run and stays until the run's
+// processRun promise settles AND its finalization (webhooks, retry
+// scheduling) has finished — the cleanup in processNextRun's .finally()
+// runs only after all of that. The mark therefore remains visible to
+// maybeRetryRun for the whole run lifecycle and can never be cleared
+// "early" ahead of the retry decision. isRunAborted is the single read
+// seam every gate consults, including the hard gate inside maybeRetryRun
+// itself.
 const abortedRunIds = new Set<string>();
+
+/**
+ * Record that an operator aborted this run. Called from the run:abort
+ * handler BEFORE stopRun (see createAbortHandler): when the abort lands
+ * mid image-pull there is no container for stopRun to find, and the mark
+ * is what executeRun consults after the pull.
+ */
+export function markRunAborted(runId: string): void {
+  abortedRunIds.add(runId);
+}
+
+/**
+ * Whether an operator abort was ever received for this run on THIS
+ * runner. The answer stays true for the run's whole lifecycle (the id is
+ * removed only in processNextRun's post-finalization cleanup), so it is
+ * safe to consult from the retry path after the container has exited.
+ */
+export function isRunAborted(runId: string): boolean {
+  return abortedRunIds.has(runId);
+}
+
+/**
+ * Drop every abort mark. Test-only seam for suites that drive the
+ * module-level registry directly; production cleanup is per-id via
+ * clearRunAborted in processNextRun's .finally().
+ */
+export function resetAbortedRunsForTests(): void {
+  abortedRunIds.clear();
+}
+
+function clearRunAborted(runId: string): void {
+  abortedRunIds.delete(runId);
+}
+
 // Effective (host-clamped) container memory limit per active run, in MB.
 // Feeds the claim gate: the sum of these plus a new run's limit must fit
 // under hostTotalMemoryMb - memoryReserveMb, or the new run isn't claimed
@@ -193,7 +237,7 @@ export async function initJobQueue(): Promise<void> {
   const onAbort = createAbortHandler(
     () => activeRunIds,
     (id) => stopRun(id),
-    (id) => abortedRunIds.add(id)
+    (id) => markRunAborted(id)
   );
 
   subscriber.on('message', (channel, message) => {
@@ -453,11 +497,15 @@ export async function processNextRun(
     activeRunIds.add(run.id);
     activeRunMemoryMb.set(run.id, Math.min(run.memory_mbytes ?? config.defaultMemoryMb, usableMb));
 
-    // Process in background
+    // Process in background. The .finally() runs AFTER processRun's whole
+    // finalization — terminal UPDATE, webhooks and maybeRetryRun — so the
+    // abort mark cleared below is still visible to every retry decision
+    // made for this run. Clearing it any earlier (e.g. on container exit)
+    // would let the failure path auto-retry an operator-aborted chain.
     void runProcessor(run).finally(() => {
       activeRuns--;
       activeRunIds.delete(run.id);
-      abortedRunIds.delete(run.id);
+      clearRunAborted(run.id);
       activeRunMemoryMb.delete(run.id);
     });
   } catch (err) {
@@ -580,7 +628,7 @@ async function processRun(run: RunJob): Promise<void> {
       timeoutSecs: run.timeout_secs,
       // Checked after the image pull, before container start — an abort
       // arriving mid-pull has no container for stopRun to stop.
-      isAborted: () => abortedRunIds.has(run.id),
+      isAborted: () => isRunAborted(run.id),
     });
 
     // Determine final status
@@ -681,8 +729,21 @@ async function processRun(run: RunJob): Promise<void> {
     // Trigger webhooks
     await triggerWebhooks(runId, status);
 
-    if (status === 'FAILED') {
+    // An operator-aborted run must never auto-retry, regardless of the
+    // container's exit code. The API's abort already committed ABORTED on
+    // the row (so `status` is usually ABORTED here), but this explicit
+    // gate is defense in depth for the exit-vs-abort race: a container
+    // exiting non-zero (SIGKILL → 137, or an actor handling SIGTERM and
+    // exiting 1) in the window where our terminal UPDATE wins the row can
+    // otherwise leave status FAILED. The abort mark is lifecycle-scoped
+    // (cleared only in processNextRun's post-finalization .finally()), so
+    // it is still visible here. maybeRetryRun re-checks the same gate.
+    if (status === 'FAILED' && !isRunAborted(runId)) {
       await maybeRetryRun(run, runId);
+    } else if (status === 'FAILED' && isRunAborted(runId)) {
+      console.log(
+        `Run ${runId} failed with exit ${String(result.exitCode)} but was operator-aborted — skipping auto-retry`
+      );
     }
   } catch (err) {
     console.error(`Run ${runId} failed with error:`, err);
@@ -727,10 +788,19 @@ async function processRun(run: RunJob): Promise<void> {
 
     await persistFailureLog(run, webhookStatus);
     await triggerWebhooks(runId, webhookStatus);
-    if (webhookStatus === 'FAILED') {
+    // Same abort gate as the success path: a container kill during abort
+    // can surface here as a thrown error, and the guarded UPDATE's
+    // re-read normally yields ABORTED — but if the row still reads FAILED
+    // (terminal UPDATE committed first), only the lifecycle-scoped abort
+    // mark keeps this operator-cancelled run out of the retry scheduler.
+    if (webhookStatus === 'FAILED' && !isRunAborted(runId)) {
       await maybeRetryRun(run, runId, pool, redis, {
         infraFailure: isInfraFailure((err as Error).message),
       });
+    } else if (webhookStatus === 'FAILED') {
+      console.log(
+        `Run ${runId} errored but was operator-aborted — skipping auto-retry`
+      );
     }
   }
 }
@@ -1018,6 +1088,19 @@ export async function maybeRetryRun(
   redisClient: Redis = redis,
   opts: { infraFailure?: boolean } = {}
 ): Promise<void> {
+  // Hard gate, independent of the call-site checks in processRun: an
+  // operator abort terminates the whole chain — no clone may be inserted
+  // and no run:new published, even when the container exited non-zero and
+  // the row raced into a FAILED read. Checked before ANY database work so
+  // an aborted run costs nothing. The mark lives for the run's whole
+  // lifecycle (cleared only after this function returns, in
+  // processNextRun's .finally()), so it cannot have been lost here.
+  if (isRunAborted(runId)) {
+    console.log(
+      `Skipping retry for run ${runId}: run was operator-aborted — aborted runs are never auto-retried`
+    );
+    return;
+  }
   try {
     const actorResult = await db.query<{
       max_retries: number;
