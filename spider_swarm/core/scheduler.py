@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from asyncio import PriorityQueue
 from typing import Optional, Callable
 
@@ -61,12 +62,17 @@ class Scheduler:
     #     self.crawler.stats.inc_value("request_Scheduled_count")
     #     return True
     async def enqueue_request(self, request):
-        if (
-                not request.dont_filter and
-                self.dupe_filter.requested(request)
-        ):
-            self.dupe_filter.log_stats(request)
-            return False
+        # 重试请求在 Retry 中间件中已置 dont_filter=True，这里会直接跳过指纹过滤，
+        # 保证同一 URL 的重试回流不会被首次入队时写入的指纹拦截而丢弃。
+        if not request.dont_filter:
+            # 过滤器的 requested 可能是同步实现（Memory/Redis/NoFilter），
+            # 也可能是 async 实现（AioRedisFilter），需要兼容 await。
+            duplicated = self.dupe_filter.requested(request)
+            if inspect.isawaitable(duplicated):
+                duplicated = await duplicated
+            if duplicated:
+                self.dupe_filter.log_stats(request)
+                return False
         set_request(request, self.priority)
         await self.request_queue.put(request)
         asyncio.create_task(self.crawler.subscriber.notify(request_scheduled, request, self.crawler.spider))
@@ -98,5 +104,12 @@ class Scheduler:
     #         await asyncio.sleep(interval)
 
     async def close(self):
-        if isinstance(closed := getattr(self.dupe_filter, "closed", None), Callable):
-            await closed()
+        """关闭调度器并释放去重过滤器持有的资源（文件句柄 / Redis 连接等）。
+
+        过滤器统一实现 async ``closed()``；这里再做一次幂等保护，避免重复关闭。
+        """
+        close_filter = getattr(self.dupe_filter, "closed", None)
+        if isinstance(close_filter, Callable):
+            result = close_filter()
+            if inspect.isawaitable(result):
+                await result

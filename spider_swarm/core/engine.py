@@ -93,26 +93,30 @@ class Engine:
 
     async def crawl(self):
         """主逻辑"""
-        while self.running:
-            # 初始请求优先入队：原实现先取队列再取 start_requests，每次都被空队列的
-            # 超时挡住，300 个种子 URL 就要多花 30s。
-            if self.start_requests is not None:
-                try:
-                    start_request = next(self.start_requests)
-                except StopIteration:
-                    self.start_requests = None
-                except Exception as exc:
-                    self.start_requests = None
-                    self.logger.error(f"Error during start_requests:{exc}")
-                else:
-                    await self.enqueue_request(start_request)
-                    continue
+        try:
+            while self.running:
+                # 初始请求优先入队：原实现先取队列再取 start_requests，每次都被空队列的
+                # 超时挡住，300 个种子 URL 就要多花 30s。
+                if self.start_requests is not None:
+                    try:
+                        start_request = next(self.start_requests)
+                    except StopIteration:
+                        self.start_requests = None
+                    except Exception as exc:
+                        self.start_requests = None
+                        self.logger.error(f"Error during start_requests:{exc}")
+                    else:
+                        await self.enqueue_request(start_request)
+                        continue
 
-            if (request := await self._get_next_request()) is not None:
-                await self._crawl(request)
-            elif await self._exit():
-                self.running = False
-        await self.close_spider()
+                if (request := await self._get_next_request()) is not None:
+                    await self._crawl(request)
+                elif await self._exit():
+                    self.running = False
+        finally:
+            # 无论正常结束还是主循环异常退出，都必须关闭调度器（释放去重过滤器
+            # 文件句柄/Redis 连接）与下载器（关闭 aiohttp session）。
+            await self.close_spider()
 
     async def enqueue_request(self, request):
         await self._scheduler_request(request)
@@ -132,10 +136,20 @@ class Engine:
     async def _crawl(self, request):
         # 因为在task这个地方完成了两件事，下载和处理输出，所以当任务完成的时候，下载也一定完成了
         async def crawl_task():
-            outputs = await self._fetch(request)
-            # todo 处理output
-            if outputs:
-                await self._handle_spider_output(outputs)
+            try:
+                outputs = await self._fetch(request)
+                # todo 处理output
+                if outputs:
+                    await self._handle_spider_output(outputs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 单个请求的失败不能让后台任务带着未检索异常静默死亡，
+                # 否则该请求对应的重试/回流可能中断，且会刷 "Task exception was never retrieved"。
+                # spider_error 事件已在 _handle_spider_output 的输出异常边界派发，
+                # 这里只做记录与统计，避免重复通知。
+                self.logger.exception(f"crawl task failed for {request}: {exc!r}")
+                self.stats.inc_value(f"crawl_error/{type(exc).__name__}")
 
         await self.task_manager.semaphore.acquire()
         self.task_manager.create_task(crawl_task())
@@ -191,11 +205,20 @@ class Engine:
 
     async def close_spider(self):
         # 为了处理异常关闭下，请求中途断开，然后报错的问题，我们可以等所有的请求请求完毕，在关闭下载器
-        await asyncio.gather(*self.task_manager.current_task)
-        await self.scheduler.close()
-        await self.downloader.close()
+        # return_exceptions=True：个别任务抛错不影响后续资源释放。
+        if self.task_manager.current_task:
+            await asyncio.gather(*self.task_manager.current_task, return_exceptions=True)
+        # 各组件的关闭相互独立：调度器释放去重过滤器资源（文件句柄/Redis 连接）、
+        # 下载器关闭 aiohttp session 等，任一步失败都不能跳过其余清理。
+        for name, close_coro in (
+            ("scheduler", self.scheduler.close() if self.scheduler is not None else None),
+            ("downloader", self.downloader.close() if self.downloader is not None else None),
+        ):
+            if close_coro is None:
+                continue
+            try:
+                await close_coro
+            except Exception as exc:
+                self.logger.exception(f"error while closing {name}: {exc!r}")
         if self.normal:
             await self.crawler.close()
-            # # 关闭过滤器
-            # if hasattr(self.scheduler, 'dupe_filter'):
-            #     await self.scheduler.dupe_filter.closed()

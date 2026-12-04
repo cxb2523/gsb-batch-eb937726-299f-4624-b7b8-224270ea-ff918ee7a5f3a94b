@@ -30,7 +30,10 @@ class AioRedisFilter(BaseFilter):
 
     async def requested(self, request: Request) -> bool:
         fp = request_fingerprint(request)
-        if await fp in self.redis.sismember(self.redis_key, fp):
+        # 必须先 await sismember 拿到布尔结果；原写法
+        # `await fp in self.redis.sismember(...)` 因运算优先级会报错/恒真。
+        exists = await self.redis.sismember(self.redis_key, fp)
+        if exists:
             return True
         await self.add(fp)
         return False
@@ -42,11 +45,33 @@ class AioRedisFilter(BaseFilter):
         return "AioRedisFilter"
 
     def __contains__(self, item):
-        return self.redis.sismember(self.redis_key, item)
+        # 异步过滤器不支持同步 `in`；调度器统一走 await requested()。
+        return False
+
+    async def _close_client(self):
+        """释放 aioredis 客户端与连接池，避免 Redis 连接泄漏。"""
+        client = self.redis
+        if client is None:
+            return
+        for method_name in ("aclose", "close"):
+            close = getattr(client, method_name, None)
+            if callable(close):
+                try:
+                    result = close()
+                    if hasattr(result, "__await__"):
+                        await result
+                except Exception as exc:
+                    self.logger.warning(f"close aioredis client ({method_name}) failed: {exc}")
+                break
+        self.redis = None
 
     async def closed(self):
-        if not self.save_fp:
-            self.redis.delete(self.redis_key)
+        if not self.save_fp and self.redis is not None:
+            try:
+                await self.redis.delete(self.redis_key)
+            except Exception as exc:
+                self.logger.warning(f"delete redis key {self.redis_key} failed: {exc}")
+        await self._close_client()
 
 
 

@@ -101,7 +101,7 @@ MIDDLEWARES = [
 
 - `pipeline_manager.process_item` 是同步调用，异步管道的返回值不会被 `await`（待改 `common_call`）
 - `httpx` 下载器每个请求新建 `AsyncClient`，无连接复用，高并发下比 aiohttp 慢一截
-- 重试中间件读 `RETRY_TIMES`，而默认配置里写的是 `MAX_RETRY_TIMES`，不覆盖的话重试次数恒为 1
+- 重试配置已兼容：`Retry` 优先读取显式的 `RETRY_TIMES`，缺省时回退到默认配置的 `MAX_RETRY_TIMES`（兜底 3）；重试请求以 `dont_filter=True` 回流调度器并保留 `retry_times` 与优先级，调度器关闭时会释放去重过滤器的文件句柄 / Redis 连接（验收见 `tests/test_retry_acceptance.py`）
 
 ## 致谢
 

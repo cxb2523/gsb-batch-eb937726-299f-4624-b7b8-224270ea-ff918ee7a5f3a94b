@@ -74,7 +74,7 @@ class MiddlewareManager:
     async def download(self, request: Request) -> Optional[Response]:
         """called in the downloader"""
         try:
-            response = await self._process_request(request)
+            result = await self._process_request(request)
         except KeyError:
             #在下载器的时候有预留东西，self.request_method如果传的不是get或post会抛出keyerror
             raise RequestMethodError(f"{request.method.lower()} is not allowed")
@@ -85,20 +85,32 @@ class MiddlewareManager:
             # reason = exc.msg
             # if reason:
             #     self._stats.inc_value(f"request_ignore_reason/{reason}")
-            response = await self._process_exception(request, exc)
+            result = await self._process_exception(request, exc)
         except Exception as exc:
             self._stats.inc_value(f"download_error/{exc.__class__.__name__}")
-            response = await self._process_exception(request, exc)
+            result = await self._process_exception(request, exc)
         else:
-            # 临时性代码
-            create_task(self.crawler.subscriber.notify(response_received, response, self.crawler.spider))
-            # self.crawler.stats.inc_value("response_received_count")
-        if isinstance(response, Response):
-            response = await self._process_response(request, response)
-        if isinstance(response, Request):
-            await self.crawler.engine.enqueue_request(request)
+            # 只有真正下载得到 Response 时才派发 response_received；
+            # process_request 短路返回 Request 时它不是一个响应。
+            if isinstance(result, Response):
+                # 临时性代码
+                create_task(self.crawler.subscriber.notify(response_received, result, self.crawler.spider))
+                # self.crawler.stats.inc_value("response_received_count")
+
+        # process_request / process_exception 阶段若短路返回了 Response，
+        # 仍需走完 process_response 链（重试等逻辑都在该链上）。
+        if isinstance(result, Response):
+            result = await self._process_response(request, result)
+
+        # 中间件链任意阶段返回 Request（典型：Retry 回流的重试请求）时，
+        # 统一在这里把“中间件返回的那个 Request”回流给调度器，并且只入队一次：
+        #  - 不能入队最初传入的 request：中间件可能返回一个改写后的新 Request；
+        #  - _process_* 链在第一个 Request 返回时即停止，不会有多个阶段各自入队；
+        #  - 返回 None 给 Downloader/Engine，调用方不会再触发回调或二次入队。
+        if isinstance(result, Request):
+            await self.crawler.engine.enqueue_request(result)
             return None
-        return response
+        return result
 
     def _add_method(self):
         for middleware in self.middlewares:

@@ -19,7 +19,12 @@ STATS_DUMP = True
 # retry
 RETRY_HTTP_CODES = [500, 502, 503, 504, 522, 524, 408, 429]
 IGNORE_HTTP_CODES = [403, 404]
+# 最大重试次数（首次请求之外的重试次数上限）。
+# Retry 中间件同时兼容 RETRY_TIMES 与 MAX_RETRY_TIMES：
+# 显式配置 RETRY_TIMES 时优先使用；否则读取这里的 MAX_RETRY_TIMES；都缺失时兜底为 3。
 MAX_RETRY_TIMES = 3
+# 也可以直接覆盖 RETRY_TIMES，效果等同（优先级更高）：
+# RETRY_TIMES = 3
 
 # MIDDLEWARES = [
 #     "spider_swarm.middleware.request_ignore.RequestIgnore",

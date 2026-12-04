@@ -34,10 +34,41 @@ class RedisFilter(BaseFilter):
     def __contains__(self, item):
         return self.redis.sismember(self.redis_key, item)
 
+    async def _close_client(self):
+        """释放 redis 客户端持有的连接池，避免连接泄漏。兼容新旧 redis-py 与异步客户端。"""
+        client = self.redis
+        if client is None:
+            return
+        # redis-py >= 4.4/5 的同步 Redis.close() 为同步方法；
+        # 若传入的是异步客户端，close()/aclose() 返回协程，则 await 它。
+        for method_name in ("close", "aclose"):
+            close = getattr(client, method_name, None)
+            if callable(close):
+                try:
+                    result = close()
+                    if hasattr(result, "__await__"):
+                        await result
+                except Exception as exc:  # 关闭阶段不应阻断爬虫退出
+                    self.logger.warning(f"close redis client ({method_name}) failed: {exc}")
+                break
+        else:
+            pool = getattr(client, "connection_pool", None)
+            disconnect = getattr(pool, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    disconnect()
+                except Exception as exc:
+                    self.logger.warning(f"disconnect redis pool failed: {exc}")
+        self.redis = None
+
     async def closed(self):
-        if not self.save_fp:
-            self.redis.delete(self.redis_key)
-            self.logger.info(f"Redis key {self.redis_key} has been deleted")
+        if not self.save_fp and self.redis is not None:
+            try:
+                self.redis.delete(self.redis_key)
+                self.logger.info(f"Redis key {self.redis_key} has been deleted")
+            except Exception as exc:
+                self.logger.warning(f"delete redis key {self.redis_key} failed: {exc}")
+        await self._close_client()
 
 
 

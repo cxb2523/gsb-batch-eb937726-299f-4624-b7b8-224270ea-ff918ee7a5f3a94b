@@ -19,15 +19,15 @@ class RequestIgnore:
     async def request_ignore(self, exc, request, _spider):
         self.logger.info(f"{request} ignored.")
         self.stats.inc_value("request_ignore_count")
-        reason = exc.msg
+        reason = getattr(exc, "msg", None) or str(exc)
         if reason:
             self.stats.inc_value(f"request_ignore_reason/{reason}")
-    @staticmethod
+
     def process_exception(self, request, exc, spider):
-        if isinstance(exc, IgnoreRequest):
-            self.stats.inc_value("request_ignore")
-            self.logger.info(f"{request.url} is ignored")
-            return True
+        # IgnoreRequest 已在 MiddlewareManager.download 的 except 分支中
+        # 通过 ignore_request 事件完成统计与日志；这里返回 None 让异常链
+        # 继续传递（Retry 等中间件只处理可重试异常，不会拦截 IgnoreRequest），
+        # 最终由 MiddlewareManager 重新抛出并结束该请求。
         return None
 
 

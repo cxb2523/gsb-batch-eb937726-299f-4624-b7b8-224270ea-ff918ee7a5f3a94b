@@ -14,10 +14,12 @@ class BaseFilter(ABC):
         return cls(*args, **kwargs)
 
     def requested(self, request: Request) -> bool:
+        """判断请求是否已见过：见过返回 True（调用方应丢弃），否则记录指纹并返回 False。"""
         fp = request_fingerprint(request)
         if fp in self:
             return True
         self.add(fp)
+        return False
 
     # 需要有一个方法判断当前的请求是否被请求过，不管写几个过滤器，必须有方法，判断是否在请求过的容器里面
     # 用内存，文件，数据库，通用条件使用in, 默认会调用__contains__方法

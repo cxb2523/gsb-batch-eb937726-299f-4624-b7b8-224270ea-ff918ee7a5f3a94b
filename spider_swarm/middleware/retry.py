@@ -25,6 +25,23 @@ _retry_exceptions = [
     ClientConnectorError,
 ]
 
+# 默认最大重试次数：default_settings 中声明的是 MAX_RETRY_TIMES，
+# 这里作为两套配置名都缺失时的兜底值，与默认配置保持一致。
+DEFAULT_MAX_RETRY_TIMES = 3
+
+
+def resolve_max_retry_times(settings) -> int:
+    """兼容 RETRY_TIMES 与 MAX_RETRY_TIMES 两个配置名。
+
+    优先级：显式配置的 ``RETRY_TIMES`` > 默认配置中的 ``MAX_RETRY_TIMES`` > 3。
+    注意不能直接用 ``settings.getint("RETRY_TIMES")``：key 缺失时 SettingsManager
+    的 getint 默认值是 1，会导致未显式覆盖时重试次数恒为 1。
+    """
+    value = settings.get("RETRY_TIMES")
+    if value is None:
+        value = settings.get("MAX_RETRY_TIMES", DEFAULT_MAX_RETRY_TIMES)
+    return int(value)
+
 
 class Retry:
 
@@ -51,10 +68,10 @@ class Retry:
         o = cls(
             retry_http_codes=crawler.settings.getlist("RETRY_HTTP_CODES"),
             ignore_http_codes=crawler.settings.getlist("IGNORE_HTTP_CODES"),
-            max_retry_times=crawler.settings.getint("RETRY_TIMES"),
+            max_retry_times=resolve_max_retry_times(crawler.settings),
             retry_exceptions=crawler.settings.getlist("RETRY_EXCEPTIONS"),
             stats=crawler.stats,
-            retry_priority=crawler.settings.getint("RETRY_PRIORITY")
+            retry_priority=crawler.settings.getint("RETRY_PRIORITY", 0)
         )
         return o
 
@@ -83,19 +100,28 @@ class Retry:
 
     def _retry(self, request, reason, spider):
         """如果状态码有问题，会重试，第一次进来给默认值0，"""
-        # todo 去重的逻辑还没写，要保证重试的请求不要被请求过滤器给过滤掉
-        # 重新发起的请求它的请求的优先级应该怎么定
+        # 返回值约定：
+        # - 还有重试次数：返回同一个 request（已更新 retry_times / priority / dont_filter），
+        #   由 MiddlewareManager 统一回流到调度器，保证整条链路只入队一次；
+        # - 重试耗尽：返回 None，process_response 会回退为原始 Response，
+        #   由后续中间件（如 ResponseFilter）正常放弃该请求，并计入 retry/give_up_count。
         retry_times = request.meta.get("retry_times", 0)  #因为第一次进来获取不到，给默认值0
         if retry_times < self.max_retry_times:
             retry_times += 1
             self.logger.info(f"{spider} {request} {reason} retrying {retry_times} times...")
             request.meta["retry_times"] = retry_times
+            # 重试请求必须绕过指纹去重：该 URL 的指纹在首次入队时已写入过滤器，
+            # 若不置位 dont_filter，回流时会被判定为重复请求而丢弃。
             request.dont_filter = True
+            # 保留并应用优先级调整（RETRY_PRIORITY，默认 0；可按队列方向配置）。
             request.priority = request.priority + self.retry_priority
+            # 标记这是重试回流请求，便于调度器/引擎识别。
+            request.meta["is_retry"] = True
             self.stats.inc_value("retry/count")
             return request
         else:
             self.logger.warning(f"{spider} {request} {reason} retrying max {self.max_retry_times} times, give up")
+            self.stats.inc_value("retry/give_up_count")
             return None
 
 

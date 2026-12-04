@@ -31,7 +31,11 @@ class RequestMethodError(Exception):
     pass
 
 class IgnoreRequest(Exception):
-    pass
+    """请求被中间件主动忽略。msg 用于统计 ignore_reason，缺省为空字符串。"""
+
+    def __init__(self, msg: str = ""):
+        self.msg = msg
+        super().__init__(msg)
 
 class NotConfigured(Exception):
     pass
