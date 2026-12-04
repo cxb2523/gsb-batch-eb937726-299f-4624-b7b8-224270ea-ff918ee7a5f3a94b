@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `crawl_site` / `crawl_site_async` now report one reconciled finishing path for every run: `termination_reason` is `"complete"`, `"max_pages"` (page-cap truncation) or `"timeout"` (overall-timeout truncation), with matching `complete` / `truncated_by_max_pages` / `truncated_by_timeout` booleans and aliases (`completion_status`, `finish_reason`, `truncated`, `truncation_reason`, `reached_max_pages`, `timed_out`). The legacy `total_pages`, `successful_pages`, `failed_pages` and `error_count` meanings are unchanged.
+- An overall site-crawl timeout no longer discards pages completed before the deadline: the DFS crawl is consumed in streaming mode with a per-page deadline, finished documents are retained and counted from the actual document list, and the timeout is appended to `errors` as one entry with stage `crawl_timeout`.
+- Reaching `max_pages` stops consuming the crawl stream immediately and is flagged as page-cap truncation in stats. Build failures (stage `build`) and page crawl failures (stage `crawl`) are always recorded in `errors` with distinguishable stages instead of only logged; URLs and `(url, stage)` errors are deduplicated so one URL is counted once.
+- The sync `crawl_site` wrappers (both `crawler.site` and the public `crawler` package entry) now accept and forward `timeout`, returning the same `SiteCrawlResult` structure as `crawl_site_async`.
+- The CLI `crawl --site --json` emits a `{"documents", "summary", "stats", "errors"}` envelope (also written to `crawl_results.json` in output directories), gains a `--timeout` flag, and logs the termination reason and every staged error. The MCP `crawl_site` JSON output includes `errors` and the new termination fields, and its Markdown output appends a crawl-summary section.
+
 ## [0.33.2] - 2026-11-05
 
 ### Changed

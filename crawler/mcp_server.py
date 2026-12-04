@@ -197,11 +197,44 @@ def _format_multiple_docs_markdown(docs: List[CrawledDocument]) -> str:
     return "\n".join(sections)
 
 
+def _format_site_summary(stats: Optional[dict], errors: Optional[list]) -> str:
+    """Render a human-readable termination/error summary for markdown output."""
+    stats = stats or {}
+    reason = stats.get("termination_reason", "unknown")
+    reason_label = {
+        "complete": "complete (all pages processed)",
+        "max_pages": "truncated at max_pages",
+        "timeout": "truncated by overall timeout (earlier pages kept)",
+    }.get(reason, str(reason))
+
+    lines = [
+        "",
+        "---",
+        "## Crawl summary",
+        f"- Termination: `{reason}` ({reason_label})",
+        (
+            f"- Pages: {stats.get('total_pages', 0)} total, "
+            f"{stats.get('successful_pages', 0)} successful, "
+            f"{stats.get('failed_pages', 0)} failed"
+        ),
+        f"- Errors: {stats.get('error_count', len(errors or []))}",
+    ]
+    if errors:
+        lines.append("- Error details:")
+        for error in errors:
+            stage = error.get("stage", "unknown")
+            url = error.get("url", "")
+            message = error.get("error", "")
+            lines.append(f"  - [{stage}] {url}: {message}")
+    return "\n".join(lines)
+
+
 def _format_output(
     docs: List[CrawledDocument],
     output_format: OutputFormat,
     stats: Optional[dict] = None,
     remove_links: bool = False,
+    errors: Optional[list] = None,
 ) -> str:
     """Format crawl results based on output format."""
     if output_format == OutputFormat.json:
@@ -221,12 +254,18 @@ def _format_output(
         }
         if stats:
             result["stats"] = stats
+        if errors is not None:
+            result["errors"] = errors
         return json.dumps(result, indent=2, ensure_ascii=False)
     else:
         # Markdown format
         output = _format_multiple_docs_markdown(docs)
         if remove_links:
             output = _strip_markdown_links(output)
+        # Site crawls pass stats so the default markdown output also reports
+        # the finishing path and staged errors.
+        if stats:
+            output += _format_site_summary(stats, errors)
         return output
 
 
@@ -351,6 +390,17 @@ async def crawl_site(
     Returns:
         Crawled content from all pages in the specified format.
 
+        JSON output includes ``stats`` with the legacy counters
+        (``total_pages``, ``successful_pages``, ``failed_pages``,
+        ``error_count``) plus ``termination_reason`` which is one of
+        ``"complete"`` (normal finish), ``"max_pages"`` (page-cap truncation)
+        or ``"timeout"`` (overall-timeout truncation), together with
+        ``complete`` / ``truncated_by_max_pages`` / ``truncated_by_timeout``
+        booleans. ``errors`` lists per-page build failures (stage
+        ``"build"``), crawl failures (stage ``"crawl"``) and the optional
+        overall-timeout marker (stage ``"crawl_timeout"``). Timed-out crawls
+        still return the documents completed before the deadline.
+
     Examples:
         # Basic site crawl
         crawl_site(url="https://docs.example.com")
@@ -396,6 +446,9 @@ async def crawl_site(
             timeout=timeout,
         )
     except TimeoutError:
+        # Defensive fallback: crawl_site_async normally reports timeout as a
+        # structured result with the pages already collected. This branch
+        # keeps older callers/monkeypatched entry points well-formed.
         timeout_doc = CrawledDocument(
             request_url=url,
             final_url=url,
@@ -403,25 +456,48 @@ async def crawl_site(
             markdown="",
             error_message="Site crawl timed out",
         )
+        timeout_errors = [
+            {"url": url, "error": "Site crawl timed out", "stage": "crawl_timeout"}
+        ]
         timeout_stats = {
             "total_pages": 1,
             "successful_pages": 0,
             "failed_pages": 1,
             "error_count": 1,
+            "termination_reason": "timeout",
+            "complete": False,
+            "completed": False,
+            "truncated": True,
+            "truncation_reason": "timeout",
+            "truncated_by_max_pages": False,
+            "truncated_by_timeout": True,
+            "reached_max_pages": False,
+            "timed_out": True,
+            "completion_status": "timeout",
+            "finish_reason": "timeout",
         }
         return _format_output(
-            [timeout_doc], fmt, stats=timeout_stats, remove_links=remove_links
+            [timeout_doc],
+            fmt,
+            stats=timeout_stats,
+            remove_links=remove_links,
+            errors=timeout_errors,
         )
 
     LOGGER.info(
-        "Site crawl complete: %d pages (%d successful, %d failed)",
+        "Site crawl finished: termination=%s | %d pages (%d successful, %d failed)",
+        result.stats.get("termination_reason", "unknown"),
         result.stats.get("total_pages", 0),
         result.stats.get("successful_pages", 0),
         result.stats.get("failed_pages", 0),
     )
 
     return _format_output(
-        result.documents, fmt, stats=result.stats, remove_links=remove_links
+        result.documents,
+        fmt,
+        stats=result.stats,
+        remove_links=remove_links,
+        errors=getattr(result, "errors", []),
     )
 
 

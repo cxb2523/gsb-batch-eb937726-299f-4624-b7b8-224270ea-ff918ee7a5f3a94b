@@ -334,8 +334,13 @@ def crawl_site(
     include_subdomains: bool = False,
     dedup_mode: str = "exact",
     auth: Optional[AuthInput] = None,
+    timeout: float | None = None,
 ) -> SiteCrawlResult:
-    """Synchronous wrapper for crawl_site_async."""
+    """Synchronous wrapper for crawl_site_async.
+
+    Returns the same ``SiteCrawlResult`` structure (documents, staged
+    errors and termination-aware stats) as the async entry point.
+    """
     return asyncio.run(
         crawl_site_async(
             url,
@@ -344,5 +349,6 @@ def crawl_site(
             include_subdomains=include_subdomains,
             dedup_mode=dedup_mode,
             auth=auth,
+            timeout=timeout,
         )
     )

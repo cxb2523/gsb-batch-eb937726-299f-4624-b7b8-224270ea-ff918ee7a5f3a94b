@@ -149,8 +149,60 @@ def _write_output(
     json_output: bool,
     remove_links: bool = False,
     links_only: bool = False,
+    stats: Optional[Dict[str, Any]] = None,
+    errors: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
-    """Write documents to output destination."""
+    """Write documents to output destination.
+
+    For site crawls ``stats`` (and optionally ``errors``) are passed so the
+    JSON output is a single envelope carrying the termination classification
+    (complete / max-pages truncation / timeout truncation) alongside the
+    documents. Non-site calls leave ``stats`` as ``None`` and keep the
+    historical array/single-document JSON shapes.
+    """
+    if stats is not None and json_output and not links_only:
+        doc_dicts = []
+        for doc in docs:
+            doc_dict = _doc_to_dict(doc)
+            if remove_links and doc_dict.get("markdown"):
+                doc_dict["markdown"] = _strip_markdown_links(doc_dict["markdown"])
+            doc_dicts.append(doc_dict)
+
+        payload: Dict[str, Any] = {
+            "documents": doc_dicts,
+            "summary": {
+                "total": len(docs),
+                "successful": sum(1 for d in docs if d.status == "success"),
+                "failed": sum(1 for d in docs if d.status == "failed"),
+            },
+            "stats": stats,
+        }
+        if errors is not None:
+            payload["errors"] = errors
+        rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+
+        if output is None:
+            print(rendered)
+            return
+
+        out_path = Path(output)
+        is_directory_output = False
+        if output.endswith(("/", "\\")):
+            is_directory_output = True
+        elif out_path.exists() and out_path.is_dir():
+            is_directory_output = True
+        elif not out_path.exists() and out_path.suffix == "":
+            is_directory_output = True
+
+        if is_directory_output:
+            out_path.mkdir(parents=True, exist_ok=True)
+            out_path = out_path / "crawl_results.json"
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        logging.info("Wrote site crawl results (%d documents) to %s", len(docs), out_path)
+        return
+
     if links_only:
 
         def _render_doc(doc: CrawledDocument) -> str:
@@ -330,6 +382,16 @@ Examples:
         help="Maximum pages to crawl for site crawling (default: 25)",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            "Overall site crawl timeout in seconds (default: 120). Pages "
+            "completed before the deadline are kept and the result is marked "
+            "as timeout-truncated."
+        ),
+    )
+    parser.add_argument(
         "--include-subdomains",
         action="store_true",
         help="Include subdomains in site crawl",
@@ -385,6 +447,8 @@ async def _run_crawl_async(args: argparse.Namespace) -> int:
     from . import crawl_page_async, crawl_pages_async, crawl_site_async
 
     docs: List[CrawledDocument] = []
+    site_stats: Optional[Dict[str, Any]] = None
+    site_errors: Optional[List[Dict[str, Any]]] = None
     auth = (
         {"storage_state": args.storage_state}
         if getattr(args, "storage_state", None)
@@ -409,14 +473,27 @@ async def _run_crawl_async(args: argparse.Namespace) -> int:
             include_subdomains=args.include_subdomains,
             dedup_mode=args.dedup_mode,
             auth=auth,
+            timeout=getattr(args, "timeout", None),
         )
         docs = result.documents
+        site_stats = result.stats
+        site_errors = list(getattr(result, "errors", []) or [])
         logging.info(
-            "Site crawl complete: %d pages (%d successful, %d failed)",
-            result.stats.get("total_pages", 0),
-            result.stats.get("successful_pages", 0),
-            result.stats.get("failed_pages", 0),
+            "Site crawl finished: termination=%s | %d pages "
+            "(%d successful, %d failed) | %d error(s)",
+            site_stats.get("termination_reason", "unknown"),
+            site_stats.get("total_pages", 0),
+            site_stats.get("successful_pages", 0),
+            site_stats.get("failed_pages", 0),
+            site_stats.get("error_count", len(site_errors)),
         )
+        for error in site_errors:
+            logging.warning(
+                "Site crawl error [%s] %s: %s",
+                error.get("stage", "unknown"),
+                error.get("url", ""),
+                error.get("error", ""),
+            )
 
     elif len(args.urls) == 1:
         logging.info("Crawling: %s", args.urls[0])
@@ -454,6 +531,8 @@ async def _run_crawl_async(args: argparse.Namespace) -> int:
         args.json_output,
         remove_links=args.remove_links,
         links_only=getattr(args, "links_only", False),
+        stats=site_stats,
+        errors=site_errors,
     )
 
     return 0 if successful else 1
