@@ -2,7 +2,6 @@ import random
 import time
 from urllib.parse import quote
 import json
-import pandas as pd
 import os
 import datetime
 import re
@@ -72,9 +71,40 @@ class XhsSpiderTool:
             self.root.iconbitmap('mage.ico')
         except:
             pass
+        # 进行中的采集器（XhsSearchSpider / XhsUserPosted）与采集线程，
+        # 用于“停止采集”按钮和关闭窗口时通知采集线程干净收尾
+        self.active_spiders = []
+        self.collect_threads = []
         self.create_menu()
         self.create_tabs()
         self.create_bottom_info()
+
+    def register_spider(self, spider, thread=None):
+        """登记一个正在运行的采集器（及其线程），供停止/关窗时统一通知。"""
+        self.active_spiders.append(spider)
+        if thread is not None:
+            self.collect_threads.append(thread)
+
+    def stop_all(self):
+        """请求所有进行中的采集任务停止：采集线程在当前页结束后退出，
+        进度状态保留为可续采，已写入的CSV行保持完整。"""
+        for spider in self.active_spiders:
+            try:
+                spider.request_stop()
+            except Exception:
+                pass
+
+    def on_close(self):
+        """关闭窗口：先通知采集线程停止，等待其结束当前页（最多10秒）再退出。"""
+        self.stop_all()
+        deadline = time.time() + 10
+        for t in self.collect_threads:
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            t.join(timeout=remain)
+        self.root.destroy()
+        sys.exit()
 
     def create_menu(self):
         menu_bar = tk.Menu(self.root)
@@ -121,19 +151,33 @@ class XhsSpiderTool:
         claim.place(x=50, y=660)
         copyright = tk.Label(self.root, text='@马哥python说 All rights reserved.', font=('仿宋', 10), fg='grey')
         copyright.place(x=290, y=675)
+        btn_stop = ttk.Button(self.root, text='停止采集', command=self.stop_all)
+        btn_stop.place(x=740, y=665)
 
     def task1(self, txt_msglist):
-        """[专有代码已移除] 小红书搜索任务"""
+        """[专有代码已移除] 小红书搜索任务
+
+        接线约定：创建 XhsSearchSpider 后调用 self.register_spider(spider, thread)，
+        使“停止采集”按钮和关窗事件能通知采集线程干净收尾（断点可续采）。
+        """
         txt_msglist.delete('1.0', 'end')
         txt_msglist.insert('insert', '[专有代码已移除] 搜索采集功能需要专有实现')
 
     def task2(self, txt_msglist):
-        """[专有代码已移除] 用户笔记任务"""
+        """[专有代码已移除] 用户笔记任务
+
+        接线约定：创建 XhsUserPosted 后调用 self.register_spider(spider, thread)，
+        使“停止采集”按钮和关窗事件能通知采集线程干净收尾（断点可续采）。
+        """
         txt_msglist.delete('1.0', 'end')
         txt_msglist.insert('insert', '[专有代码已移除] 用户笔记采集功能需要专有实现')
 
     def task3(self, txt_msglist):
-        """[专有代码已移除] 笔记链接评论任务"""
+        """[专有代码已移除] 笔记链接评论任务
+
+        接线约定：创建 XhsSearchSpider 后调用 self.register_spider(spider, thread)，
+        使“停止采集”按钮和关窗事件能通知采集线程干净收尾（断点可续采）。
+        """
         txt_msglist.delete('1.0', 'end')
         txt_msglist.insert('insert', '[专有代码已移除] 笔记评论采集功能需要专有实现')
 
@@ -174,7 +218,7 @@ def create_spider_root():
         os.makedirs(work_path + "/logs")
     root = tk.Tk()
     app = XhsSpiderTool(root)
-    root.protocol("WM_DELETE_WINDOW", lambda: [root.destroy(), sys.exit()])
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
     root.mainloop()
 
 

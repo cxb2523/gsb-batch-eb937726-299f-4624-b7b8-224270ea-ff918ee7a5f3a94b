@@ -1,8 +1,8 @@
 import random
 import time
 import json
-import pandas as pd
 import csv
+import math
 import os
 import datetime
 import re
@@ -12,6 +12,8 @@ from tkinter import ttk
 from tkinter import messagebox
 import urllib.parse
 import threading
+
+from collect_progress import PagedCollector, StopController
 
 
 class XhsSearchSpider:
@@ -26,7 +28,8 @@ class XhsSearchSpider:
 
     def __init__(self, search_keyword_list, note_type, sort, detail_tag, pic_tag, max_num_note, note_time,
                  note_id_list, note_link_list, kw_cmt_list,
-                 start_date, end_date, ip_list, max_page_cmt, max_count, level2_val, cmt_tag_val, txt_msglist, logger):
+                 start_date, end_date, ip_list, max_page_cmt, max_count, level2_val, cmt_tag_val, txt_msglist, logger,
+                 stop_controller=None, output_dir='.'):
         self.txt_msglist = txt_msglist
         self.logger = logger
         self.describe = []
@@ -49,10 +52,16 @@ class XhsSearchSpider:
         self.note_link_list = note_link_list
         self.level2 = level2_val
         self.cmt_tag = cmt_tag_val
+        self.stop_controller = stop_controller or StopController()
+        self.output_dir = output_dir
         now = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
         self.result_file1 = '小红书搜索_{}.csv'.format(now)
         self.result_file2 = '小红书评论_{}.csv'.format(now)
         self.result_file3 = '小红书笔记_{}.csv'.format(now)
+
+    def request_stop(self):
+        """请求停止采集：当前页写完后退出，进度保留为可续采状态。"""
+        self.stop_controller.stop()
 
     def tk_show(self, context):
         self.logger.info(context)
@@ -129,20 +138,55 @@ class XhsSearchSpider:
         """[专有代码已移除] 筛选评论数据"""
         pass
 
-    def get_xhs_comment(self, v_note_id_list, v_note_link_list=None):
-        """[专有代码已移除] 采集小红书笔记评论
+    def fetch_comment_page(self, v_note_id, v_page):
+        """[专有代码已移除] 请求评论接口，返回一页评论行数据
 
-        原实现核心流程：
-        1. 遍历笔记ID列表
-        2. 构造评论API请求参数和签名
-        3. 请求评论接口，解析JSON
-        4. 提取评论内容、评论者信息、IP属地、点赞数等
-        5. 支持一级评论、二级评论、展开评论
-        6. 多cookie轮换机制
-        7. 分页循环，控制最大页数和最大采集量
+        返回值约定（供断点续采分页循环使用）：
+        - 行列表（可为空列表）：该页数据，每行对应CSV一行
+        - None：该笔记没有更多评论页
         """
-        self.tk_show('\n[专有代码已移除] 评论采集功能需要专有实现')
-        self._safe_showinfo('提示', '评论采集功能需要专有实现，未包含在本开源版本中')
+        return None
+
+    def get_xhs_comment(self, v_note_id_list, v_note_link_list=None):
+        """采集小红书笔记评论（支持按页断点续采）
+
+        分页循环、进度状态读写、停止判定统一由 collect_progress.PagedCollector 实现，
+        与搜索采集、博主主页采集共用同一套逻辑。
+        """
+        note_id_list = v_note_id_list or []
+        csv_header = ['页码', '笔记id', '评论内容', '评论者昵称', '评论者id',
+                      '评论时间', 'IP属地', '点赞数', '评论级别']
+        task_params = {
+            'note_ids': list(note_id_list),
+            'max_page_cmt': self.max_page_cmt,
+            'max_count': self.max_count,
+            'level2': self.level2,
+            'cmt_tag': self.cmt_tag,
+            'kw_cmt_list': list(self.kw_cmt_list) if self.kw_cmt_list else [],
+            'start_date': self.start_date,
+            'end_date': self.end_date,
+        }
+        collector = PagedCollector(
+            task_type='comment',
+            task_params=task_params,
+            csv_prefix='小红书评论',
+            csv_header=csv_header,
+            output_dir=self.output_dir,
+            logger=self.logger,
+            on_message=self.tk_show,
+            stop_controller=self.stop_controller,
+        )
+        self.result_file2 = collector.csv_path
+        max_page = max(1, int(self.max_page_cmt))
+        page_keys = ['{}#{}'.format(note_id, page)
+                     for note_id in note_id_list
+                     for page in range(1, max_page + 1)]
+
+        def fetch_page(page_key):
+            note_id, page_no = page_key.rsplit('#', 1)
+            return self.fetch_comment_page(note_id, int(page_no))
+
+        return collector.run_pages(page_keys, fetch_page)
 
     def get_xhs_detail(self, v_keyword, v_note_idx, v_note_id, v_note_url, v_detail_tag, v_pic_tag):
         """[专有代码已移除] 采集小红书笔记详情
@@ -155,20 +199,52 @@ class XhsSearchSpider:
         """
         return {}
 
-    def get_xhs_search(self):
-        """[专有代码已移除] 关键词搜索笔记列表
+    def fetch_search_page(self, v_keyword, v_page):
+        """[专有代码已移除] 请求搜索接口，返回一页笔记行数据
 
-        原实现核心流程：
-        1. 遍历搜索关键词列表
-        2. 构造搜索API请求参数（关键词、排序、类型、时间等）
-        3. 生成请求签名
-        4. 请求搜索接口，解析JSON
-        5. 提取笔记标题、链接、作者信息、互动数据
-        6. 分页循环，控制最大笔记数
-        7. 去重后可选触发详情采集和评论采集
+        返回值约定（供断点续采分页循环使用）：
+        - 行列表（可为空列表）：该页数据，每行对应CSV一行
+        - None：该关键词没有更多搜索结果页
         """
-        self.tk_show('\n[专有代码已移除] 搜索采集功能需要专有实现')
-        self._safe_showinfo('提示', '搜索采集功能需要专有实现，未包含在本开源版本中')
+        return None
+
+    def get_xhs_search(self):
+        """关键词搜索笔记列表（支持按页断点续采）
+
+        分页循环、进度状态读写、停止判定统一由 collect_progress.PagedCollector 实现，
+        与评论采集、博主主页采集共用同一套逻辑。
+        """
+        csv_header = ['页码', '关键词', '笔记标题', '笔记链接', '笔记类型',
+                      '作者昵称', '作者id', '点赞数', '评论数', '收藏数', '分享数']
+        task_params = {
+            'keywords': list(self.search_keyword_list),
+            'note_type': self.note_type,
+            'sort': self.sort_type,
+            'note_time': self.note_time,
+            'max_num_note': self.max_num_note,
+        }
+        collector = PagedCollector(
+            task_type='search',
+            task_params=task_params,
+            csv_prefix='小红书搜索',
+            csv_header=csv_header,
+            output_dir=self.output_dir,
+            logger=self.logger,
+            on_message=self.tk_show,
+            stop_controller=self.stop_controller,
+        )
+        self.result_file1 = collector.csv_path
+        # 搜索接口每页约20条，按最大笔记数折算页数
+        pages_per_kw = max(1, math.ceil(int(self.max_num_note) / 20))
+        page_keys = ['{}#{}'.format(kw, page)
+                     for kw in self.search_keyword_list
+                     for page in range(1, pages_per_kw + 1)]
+
+        def fetch_page(page_key):
+            keyword, page_no = page_key.rsplit('#', 1)
+            return self.fetch_search_page(keyword, int(page_no))
+
+        return collector.run_pages(page_keys, fetch_page)
 
     def get_xsh_urls(self):
         """[专有代码已移除] 根据笔记链接采集评论/详情
